@@ -7,6 +7,12 @@ import html
 import base64, zlib, tempfile
 from docx import Document
 from docx.shared import Cm, Pt, RGBColor
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+from docx.enum.table import WD_ALIGN_VERTICAL
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 import pandas as pd
 import streamlit as st
 from reportlab.lib import colors
@@ -189,15 +195,52 @@ def supervisor_name_with_grade(name):
 
 
 def _replace_docx_paragraph(paragraph, replacements):
-    original = paragraph.text
-    updated = original
+    """Remplace les champs du modèle SANS perdre la mise en forme (gras, police, taille).
+
+    Chaque remplacement est appliqué run par run : le texte neuf prend la mise en forme du
+    run où commence le champ, et le reste du paragraphe garde son style d'origine.
+    """
+    runs = list(paragraph.runs)
+    if not runs:
+        return
     for old, new in replacements.items():
-        if old in updated:
-            updated = updated.replace(old, str(new or ""))
-    if updated != original:
-        # Le modèle contient des champs répartis sur plusieurs runs ; réécrire le
-        # paragraphe évite de laisser des morceaux de l'exemple dans le document.
-        paragraph.text = updated
+        if not old:
+            continue
+        new = str(new or "")
+        start = 0
+        while True:
+            full = "".join(r.text for r in runs)
+            pos = full.find(old, start)
+            if pos < 0:
+                break
+            end = pos + len(old)
+            cursor, first = 0, True
+            for run in runs:
+                text = run.text
+                run_start, run_end = cursor, cursor + len(text)
+                cursor = run_end
+                a, b = max(pos, run_start), min(end, run_end)
+                if a >= b:
+                    continue
+                local_a, local_b = a - run_start, b - run_start
+                if first:
+                    run.text = text[:local_a] + new + text[local_b:]
+                    first = False
+                else:
+                    run.text = text[:local_a] + text[local_b:]
+            start = pos + len(new)
+
+
+def _set_paragraph_text(paragraph, text):
+    """Écrit un texte dans un paragraphe en gardant la mise en forme de son premier run."""
+    runs = paragraph.runs
+    if runs:
+        runs[0].text = text
+        for extra in runs[1:]:
+            extra.text = ""
+    else:
+        paragraph.add_run(text)
+
 
 JOURS_FR = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 
@@ -235,22 +278,21 @@ def remplir_tableau_assiduite(doc, date_debut, date_fin):
     """Remplit le formulaire 4 avec les seuls jours ouvrables (dimanche-jeudi).
 
     Le tableau est redimensionné au nombre réel de journées du stage. Les lignes
-    vendredi/samedi ne sont jamais ajoutées. La mise en page est resserrée afin
-    de conserver l'attestation d'assiduité sur une seule page A4.
+    vendredi/samedi ne sont jamais ajoutées. Retourne le nombre de journées (0 si
+    le tableau n'a pas pu être rempli). La mise en page est faite ensuite, pour les
+    trois documents, par mise_en_forme_documents().
     """
     try:
         debut = date.fromisoformat(str(date_debut)[:10])
         fin = date.fromisoformat(str(date_fin)[:10])
     except Exception:
-        return
+        return 0
     if fin < debut:
-        return
+        return 0
 
-    table = next((t for t in doc.tables
-                  if len(t.rows) >= 10 and len(t.columns) >= 3
-                  and any("Observation" in c.text for c in t.rows[0].cells)), None)
+    table = _table_assiduite(doc)
     if table is None:
-        return
+        return 0
 
     jours = []
     current = debut
@@ -259,6 +301,8 @@ def remplir_tableau_assiduite(doc, date_debut, date_fin):
         if current.weekday() not in (4, 5):
             jours.append(current)
         current += timedelta(days=1)
+    if not jours:
+        return 0
 
     # La première ligne est l'en-tête. Dupliquer/supprimer les lignes de données
     # permet d'avoir exactement une ligne par journée ouvrable.
@@ -268,78 +312,252 @@ def remplir_tableau_assiduite(doc, date_debut, date_fin):
     while len(table.rows) - 1 > len(jours):
         table._tbl.remove(table.rows[-1]._tr)
 
-    mois = ["janvier", "février", "mars", "avril", "mai", "juin",
-            "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
     ordinaux = lambda n: f"{n}er Jour" if n == 1 else f"{n}ème Jour"
-
-    # Réglages compacts de la table pour que son contenu reste sur une seule page.
-    from docx.oxml import OxmlElement
-    from docx.oxml.ns import qn
-    table.autofit = True
-    tbl_pr = table._tbl.tblPr
-    margins = tbl_pr.find(qn('w:tblCellMar'))
-    if margins is None:
-        margins = OxmlElement('w:tblCellMar')
-        tbl_pr.append(margins)
-    for side, value in (("top", "25"), ("bottom", "25"), ("start", "55"), ("end", "55")):
-        node = margins.find(qn(f'w:{side}'))
-        if node is None:
-            node = OxmlElement(f'w:{side}')
-            margins.append(node)
-        node.set(qn('w:w'), value)
-        node.set(qn('w:type'), 'dxa')
-
     for idx, jour in enumerate(jours, start=1):
         row = table.rows[idx]
-        row.cells[0].text = ordinaux(idx)
-        row.cells[1].text = f"{JOURS_FR[jour.weekday()]} {jour.day:02d}/{jour.month:02d}/{jour.year}"
+        _set_paragraph_text(row.cells[0].paragraphs[0], ordinaux(idx))
+        _set_paragraph_text(row.cells[1].paragraphs[0],
+                            f"{JOURS_FR[jour.weekday()]} {jour.day:02d}/{jour.month:02d}/{jour.year}")
         # La colonne observation est volontairement vide pour l'entreprise d'accueil.
-        row.cells[2].text = ""
-        tr_pr = row._tr.get_or_add_trPr()
-        cant_split = OxmlElement('w:cantSplit')
-        tr_pr.append(cant_split)
-        for cell in row.cells:
-            for paragraph in cell.paragraphs:
-                paragraph.paragraph_format.space_before = Pt(0)
-                paragraph.paragraph_format.space_after = Pt(0)
-                paragraph.paragraph_format.line_spacing = 0.9
-                for run in paragraph.runs:
-                    run.font.size = Pt(7 if len(jours) > 12 else 8)
+        _set_paragraph_text(row.cells[2].paragraphs[0], "")
+    return len(jours)
 
-    # Compacter la première page complète, y compris la zone de signature,
-    # pour empêcher que la signature et la mention Présent/Absent débordent.
-    if doc.sections:
-        first_section = doc.sections[0]
-        first_section.top_margin = Cm(0.35)
-        first_section.bottom_margin = Cm(0.30)
-        first_section.left_margin = Cm(1.0)
-        first_section.right_margin = Cm(1.0)
-    for paragraph in doc.paragraphs:
-        paragraph.paragraph_format.space_before = Pt(0)
-        paragraph.paragraph_format.space_after = Pt(0)
-        paragraph.paragraph_format.line_spacing = 0.88
-        ptxt = paragraph.text.strip().lower()
-        if "attestation d’assiduité" in ptxt or "attestation d'assiduité" in ptxt:
-            target_size = 14
-        elif ptxt.startswith(("1)", "2)", "3)")):
-            target_size = 9
+
+def _table_assiduite(doc):
+    return next((t for t in doc.tables
+                 if len(t.rows) >= 10 and len(t.columns) >= 3
+                 and any("Observation" in c.text for c in t.rows[0].cells)), None)
+
+
+# ───────────────────────── Mise en forme des trois documents ─────────────────────────
+# Interlignes (multiples de la ligne simple). Augmentez/diminuez ces valeurs pour ajuster.
+INTERLIGNE_CONVENTION = 1.12     # Convention de stage
+INTERLIGNE_ATTESTATION = 1.20    # Attestation de stage
+
+
+def _niveau_assiduite(nb_jours):
+    """Réglages de la page d'assiduité selon le nombre de lignes du tableau.
+
+    Moins il y a de journées, plus la page peut respirer ; plus il y en a, plus on
+    resserre progressivement pour rester sur UNE seule page A4.
+    """
+    if nb_jours <= 10:
+        return dict(line=1.15, titre=14, texte=9.5, tab=9.5, row=0.75, vm=1.0, hm=1.5, pad=45, after=3)
+    if nb_jours <= 15:
+        return dict(line=1.10, titre=14, texte=9, tab=9, row=0.62, vm=0.9, hm=1.4, pad=40, after=2)
+    if nb_jours <= 22:
+        return dict(line=1.05, titre=13, texte=8.5, tab=8.5, row=0.0, vm=0.7, hm=1.2, pad=30, after=1)
+    if nb_jours <= 30:
+        return dict(line=1.00, titre=12, texte=8, tab=8, row=0.0, vm=0.5, hm=1.0, pad=25, after=0)
+    return dict(line=0.95, titre=12, texte=7.5, tab=7, row=0.0, vm=0.4, hm=1.0, pad=20, after=0)
+
+
+def _segments_pages(doc):
+    """Découpe le corps du .docx en « pages » logiques d'après les sauts de page / de section."""
+    body = doc.element.body
+    segs = [[]]
+    for el in body.iterchildren():
+        if el.tag == qn("w:sectPr"):
+            continue
+        is_p = el.tag == qn("w:p")
+        if is_p and el.xpath("./w:pPr/w:pageBreakBefore") and segs[-1]:
+            segs.append([])
+        segs[-1].append(el)
+        if not is_p:
+            continue
+        if el.xpath("./w:pPr/w:sectPr"):
+            segs.append([])
+        elif el.xpath('.//w:br[@w:type="page"]'):
+            before, after, seen = "", "", False
+            for node in el.iter():
+                if node.tag == qn("w:br") and node.get(qn("w:type")) == "page":
+                    seen = True
+                elif node.tag == qn("w:t"):
+                    if seen:
+                        after += node.text or ""
+                    else:
+                        before += node.text or ""
+            if after.strip() and not before.strip():
+                # Le saut précède le texte : ce paragraphe ouvre la page suivante.
+                segs[-1].pop()
+                if segs[-1]:
+                    segs.append([])
+                segs[-1].append(el)
+            else:
+                segs.append([])
+    return [s for s in segs if s]
+
+
+def _paragraphs_of(doc, el):
+    if el.tag == qn("w:p"):
+        yield Paragraph(el, doc._body)
+    elif el.tag == qn("w:tbl"):
+        yield from _iter_paragraphs(Table(el, doc._body))
+
+
+def _cap_font(paragraph, cap):
+    """Réduit la police uniquement si elle dépasse `cap` (ne l'agrandit jamais)."""
+    for run in paragraph.runs:
+        if run.font.size is None or run.font.size.pt > cap:
+            run.font.size = Pt(cap)
+
+
+def _marges_section(section, vm, hm):
+    section.top_margin = Cm(vm)
+    section.bottom_margin = Cm(vm)
+    section.left_margin = Cm(hm)
+    section.right_margin = Cm(hm)
+    try:
+        section.header_distance = Cm(min(0.6, vm / 2))
+        section.footer_distance = Cm(min(0.6, vm / 2))
+    except Exception:
+        pass
+
+
+def _marges_page_assiduite(doc, segs, idx_ass, table_el, vm, hm):
+    """Applique les marges de la page d'assiduité sans toucher à celles des deux autres documents."""
+    sections = doc.sections
+    if len(sections) > 1:
+        sect_idx = 0
+        for el in doc.element.body.iterchildren():
+            if table_el is not None and el is table_el:
+                break
+            if el.tag == qn("w:p") and el.xpath("./w:pPr/w:sectPr"):
+                sect_idx += 1
+        _marges_section(sections[min(sect_idx, len(sections) - 1)], vm, hm)
+        return
+    if len(segs) < 2 or idx_ass == len(segs) - 1:
+        return  # impossible d'isoler la page : on laisse les marges du modèle
+    # Section unique : on crée une coupure de section « page suivante » après l'assiduité,
+    # pour que les marges serrées ne s'appliquent PAS à la convention et à l'attestation.
+    from copy import deepcopy
+    from docx.section import Section
+    last = segs[idx_ass][-1]
+    if last.tag != qn("w:p"):
+        new_p = OxmlElement("w:p")
+        last.addnext(new_p)
+        last = new_p
+    for br in last.xpath('.//w:br[@w:type="page"]'):
+        br.getparent().remove(br)
+    for el in segs[idx_ass + 1][:1]:
+        for pbb in el.xpath("./w:pPr/w:pageBreakBefore"):
+            pbb.getparent().remove(pbb)
+    body_sect = doc.element.body.sectPr
+    for t in body_sect.xpath("./w:type"):
+        body_sect.remove(t)                     # la section suivante démarre sur une nouvelle page
+    sect_copy = deepcopy(body_sect)
+    for t in sect_copy.xpath("./w:type"):
+        sect_copy.remove(t)
+    ppr = last.get_or_add_pPr() if hasattr(last, "get_or_add_pPr") else None
+    if ppr is None:
+        ppr = Paragraph(last, doc._body)._p.get_or_add_pPr()
+    ppr.append(sect_copy)
+    _marges_section(Section(sect_copy, doc.part), vm, hm)
+
+
+def _style_table_assiduite(table, niv):
+    """Aère le tableau des journées : hauteur de ligne, centrage vertical, marges internes."""
+    tbl_pr = table._tbl.tblPr
+    margins = tbl_pr.find(qn("w:tblCellMar"))
+    if margins is None:
+        margins = OxmlElement("w:tblCellMar")
+        look = tbl_pr.find(qn("w:tblLook"))
+        if look is not None:
+            look.addprevious(margins)
         else:
-            target_size = 8
-        for run in paragraph.runs:
-            if run.font.size is None or run.font.size.pt > target_size:
-                run.font.size = Pt(target_size)
-    # Réduire aussi les espacements de tous les paragraphes contenus dans
-    # les tableaux du formulaire (le tableau des coordonnées notamment).
-    for doc_table in doc.tables:
-        for doc_row in doc_table.rows:
-            for doc_cell in doc_row.cells:
-                for paragraph in doc_cell.paragraphs:
-                    paragraph.paragraph_format.space_before = Pt(0)
-                    paragraph.paragraph_format.space_after = Pt(0)
-                    paragraph.paragraph_format.line_spacing = 0.9
-                    for run in paragraph.runs:
-                        if run.font.size is None or run.font.size.pt > 8:
-                            run.font.size = Pt(8)
+            tbl_pr.append(margins)
+    for side, value in (("top", niv["pad"]), ("left", 80), ("bottom", niv["pad"]), ("right", 80)):
+        node = margins.find(qn(f"w:{side}"))
+        if node is None:
+            node = OxmlElement(f"w:{side}")
+            margins.append(node)
+        node.set(qn("w:w"), str(value))
+        node.set(qn("w:type"), "dxa")
+    for ridx, row in enumerate(table.rows):
+        tr_pr = row._tr.get_or_add_trPr()
+        if ridx > 0 and not tr_pr.xpath("./w:cantSplit"):
+            tr_pr.append(OxmlElement("w:cantSplit"))
+        if ridx > 0 and niv["row"]:
+            for h in tr_pr.xpath("./w:trHeight"):
+                tr_pr.remove(h)
+            height = OxmlElement("w:trHeight")
+            height.set(qn("w:val"), str(int(niv["row"] * 567)))
+            height.set(qn("w:hRule"), "atLeast")
+            tr_pr.append(height)
+        for cidx, cell in enumerate(row.cells):
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            if ridx > 0 and cidx < 2:
+                for paragraph in cell.paragraphs:
+                    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+
+def _style_page_assiduite(doc, seg, niv):
+    for el in seg:
+        in_table = el.tag == qn("w:tbl")
+        for paragraph in _paragraphs_of(doc, el):
+            fmt = paragraph.paragraph_format
+            fmt.space_before = Pt(0)
+            fmt.space_after = Pt(0 if in_table else niv["after"])
+            fmt.line_spacing = niv["line"]
+            text = paragraph.text.strip()
+            low = text.lower()
+            if in_table:
+                cap = niv["tab"]
+            elif "attestation d’assiduité" in low or "attestation d'assiduité" in low or (text and text.isupper() and len(text) < 90):
+                cap = niv["titre"]
+            elif low.startswith(("1)", "2)", "3)")):
+                cap = niv["texte"] + 0.5
+            else:
+                cap = niv["texte"]
+            _cap_font(paragraph, cap)
+
+
+def _style_page_texte(doc, seg, interligne):
+    """Convention / attestation : on garde polices et contenu du modèle, on aère seulement l'interligne."""
+    for el in seg:
+        for paragraph in _paragraphs_of(doc, el):
+            if paragraph.text.strip():
+                paragraph.paragraph_format.line_spacing = interligne
+
+
+def mise_en_forme_documents(doc, nb_jours=0):
+    """Met en forme les trois documents du .docx (assiduité, convention, attestation).
+
+    - Page d'assiduité : mise en page adaptative (interligne, polices, hauteur des lignes,
+      marges) selon le nombre de journées, pour tenir sur une seule page A4.
+    - Convention et attestation : mêmes polices et même contenu que le modèle, interligne
+      légèrement augmenté et marges d'origine conservées.
+    """
+    segs = _segments_pages(doc)
+    table = _table_assiduite(doc)
+    table_el = table._tbl if table is not None else None
+    if not nb_jours and table is not None:
+        nb_jours = max(0, len(table.rows) - 1)
+    niv = _niveau_assiduite(nb_jours or 10)
+
+    if len(segs) < 2:
+        # Modèle sans saut de page identifiable : on aère l'interligne sans toucher aux polices.
+        for el in (segs[0] if segs else []):
+            for paragraph in _paragraphs_of(doc, el):
+                if paragraph.text.strip():
+                    paragraph.paragraph_format.line_spacing = INTERLIGNE_CONVENTION
+        if table is not None:
+            _style_table_assiduite(table, niv)
+        return
+
+    idx_ass = next((i for i, seg in enumerate(segs)
+                    if table_el is not None and any(e is table_el for e in seg)), 0)
+    for i, seg in enumerate(segs):
+        if i == idx_ass:
+            _style_page_assiduite(doc, seg, niv)
+        elif i == len(segs) - 1 and len(segs) >= 3:
+            _style_page_texte(doc, seg, INTERLIGNE_ATTESTATION)
+        else:
+            _style_page_texte(doc, seg, INTERLIGNE_CONVENTION)
+    if table is not None:
+        _style_table_assiduite(table, niv)
+    _marges_page_assiduite(doc, segs, idx_ass, table_el, niv["vm"], niv["hm"])
+
 
 ANNEES_FR = {"1": "première", "2": "deuxième", "3": "troisième", "4": "quatrième", "5": "cinquième"}
 SPECIALITES_INGENIEUR = {"EI": "électricité industrielle", "RSE": "réseaux et sources d'énergie"}
@@ -439,7 +657,7 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
     doc = Document(str(CONVENTION_TEMPLATE))
     r = request_data
     s = student or {}
-    remplir_tableau_assiduite(doc, r.get("date_debut", ""), r.get("date_fin", ""))
+    nb_jours_assiduite = remplir_tableau_assiduite(doc, r.get("date_debut", ""), r.get("date_fin", ""))
     nom, prenom = s.get("nom", "") or "", s.get("prenom", "") or ""
     full_name = f"{nom} {prenom}".strip()
     company = r.get("entreprise", "")
@@ -512,6 +730,9 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
                 run.bold = True
                 run.font.size = Pt(14)
                 run.font.color.rgb = RGBColor(23, 63, 95)
+
+    # Mise en forme finale des trois documents (après l'ajout éventuel du titre ci-dessus).
+    mise_en_forme_documents(doc, nb_jours_assiduite)
 
     out = io.BytesIO()
     doc.save(out)
