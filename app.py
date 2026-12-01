@@ -72,7 +72,7 @@ LOGO_CANDIDATES = [APP_DIR / "logo.PNG", APP_DIR / "logo.png", APP_DIR / "logo_f
 LOGO_FILE = next((p for p in LOGO_CANDIDATES if p.is_file()), None)
 
 PROMOTIONS_STAGE_REMUNERE = {
-    "M2CE", "M2ER", "M2RE", "M2ME",
+    "M2CE", "M2ER", "M2RE", "M2ME", "M2RT", "M2ST",
     "M1MCIL", "M2MCIL", "MCIL2", "MCIL3", "ING3EI", "ING3RSE",
     "ING4EI", "ING4RSE", "ING5RSE",
 }
