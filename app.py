@@ -116,6 +116,18 @@ PROMOTIONS_STAGE_REMUNERE = {
     "M1MCIL", "M2MCIL", "MCIL2", "MCIL3", "ING3EI", "ING3RSE",
     "ING4EI", "ING4RSE", "ING5RSE",
 }
+
+
+def est_eligible_stage_remunere(departement, promotion):
+    """TLC : toutes les promotions sont éligibles au stage rémunéré.
+
+    ELT : conserver la liste réglementaire des promotions déjà définie.
+    """
+    if clean_text(departement).casefold() == DEPARTEMENT_TLC.casefold():
+        return True
+    return norm_promo(promotion) in PROMOTIONS_STAGE_REMUNERE
+
+
 TYPES_DEMANDE_STAGE = ("Stage rémunéré", "Stage non rémunéré")
 
 
@@ -1380,7 +1392,7 @@ def stage_dashboard_data(students_df, db_path, departement=None):
     if "Congé académique" in eligible.columns:
         eligible = eligible[~eligible["Congé académique"].apply(is_academic_leave)].copy()
     eligible["Promotion"] = eligible["Promotion"].apply(clean_text)
-    eligible = eligible[eligible["Promotion"].apply(lambda x: norm_promo(x) in PROMOTIONS_STAGE_REMUNERE)].copy()
+    eligible = eligible[eligible.apply(lambda row: est_eligible_stage_remunere(row["_departement_source"], row["Promotion"]), axis=1)].copy()
     eligible["Matricule"] = eligible["Mat. Etudiant"].apply(normalize_matricule)
     eligible["Nom"] = eligible["Nom"].apply(clean_text)
     eligible["Prénom"] = eligible["Prénom"].apply(clean_text)
@@ -2000,7 +2012,8 @@ if page == "Demande de stage":
                     "AND signed_pdf IS NULL LIMIT 1", (matricule_key,)
                 ).fetchone() is not None
 
-            if (norm_promo(main_student["promotion"]) in PROMOTIONS_STAGE_REMUNERE
+            if (clean_text(main_student.get("departement", "")).casefold() != DEPARTEMENT_TLC.casefold()
+                    and est_eligible_stage_remunere(main_student.get("departement"), main_student["promotion"])
                     and favorable_previous_requests and not reapply_authorized and not open_pending and not edit_authorized_any):
                 previous = favorable_previous_requests[0]
                 st.error(
@@ -2022,7 +2035,8 @@ if page == "Demande de stage":
                     "par l'administration, veuillez contacter le service responsable."
                 )
                 st.stop()
-            elif (norm_promo(main_student["promotion"]) in PROMOTIONS_STAGE_REMUNERE
+            elif (clean_text(main_student.get("departement", "")).casefold() != DEPARTEMENT_TLC.casefold()
+                    and est_eligible_stage_remunere(main_student.get("departement"), main_student["promotion"])
                     and favorable_previous_requests and reapply_authorized):
                 previous = favorable_previous_requests[0]
                 st.warning(
@@ -2033,7 +2047,23 @@ if page == "Demande de stage":
                 st.caption(f"Avis favorable précédent : STG-{int(previous['id']):05d} — "
                            f"{previous.get('vice_dean_date') or 'date non renseignée'}.")
 
-            if norm_promo(main_student["promotion"]) in PROMOTIONS_STAGE_REMUNERE:
+            departement_etudiant = clean_text(main_student.get("departement", ""))
+            if departement_etudiant.casefold() == DEPARTEMENT_TLC.casefold():
+                # TLC : le stage rémunéré est le choix proposé par défaut, mais l'étudiant
+                # conserve également la possibilité de déposer un stage non rémunéré
+                # (notamment un deuxième stage) ou une demande de visite en entreprise.
+                st.success(
+                    f"Étudiant reconnu : {main_student['nom']} {main_student['prenom']} — "
+                    f"{main_student['promotion']} — stage rémunéré éligible."
+                )
+                selected_stage_type = st.radio(
+                    "Choisissez le type de demande",
+                    ["Stage rémunéré", "Stage non rémunéré", "Visite en entreprise"],
+                    index=0,
+                    horizontal=True,
+                    key=f"type_demande_tlc_{normalize_matricule(main_student['matricule'])}"
+                )
+            elif est_eligible_stage_remunere(main_student.get("departement"), main_student["promotion"]):
                 selected_stage_type = "Stage rémunéré"
                 st.success(f"Étudiant reconnu : {main_student['nom']} {main_student['prenom']} — {main_student['promotion']} — stage rémunéré autorisé.")
             else:
@@ -2046,6 +2076,23 @@ if page == "Demande de stage":
                 )
                 # Une décision favorable antérieure pour un stage rémunéré n'empêche pas
                 # l'étudiant de déposer une demande de visite ou de stage non rémunéré.
+
+            # Pour TLC, un avis favorable antérieur bloque uniquement un nouveau stage
+            # rémunéré ; il ne bloque pas le deuxième stage non rémunéré ni une visite.
+            if (clean_text(main_student.get("departement", "")).casefold() == DEPARTEMENT_TLC.casefold()
+                    and selected_stage_type == "Stage rémunéré"
+                    and favorable_previous_requests and not reapply_authorized
+                    and not open_pending and not edit_authorized_any):
+                previous = favorable_previous_requests[0]
+                st.error(
+                    "⛔ Un avis favorable a déjà été accordé pour un stage rémunéré avec ce matricule. "
+                    "Vous pouvez toutefois choisir un stage non rémunéré ou une visite en entreprise."
+                )
+                st.warning(
+                    f"**Dossier précédent :** STG-{int(previous['id']):05d} — "
+                    f"**Date de l'avis favorable :** {previous.get('vice_dean_date') or 'Non renseignée'}"
+                )
+                st.stop()
 
     pending_request = None
     if main_student and not main_student.get("est_en_conge_academique") and selected_stage_type in TYPES_DEMANDE_STAGE:
@@ -2087,7 +2134,7 @@ if page == "Demande de stage":
             st.write(f"Téléphone : {main_student['telephone']} | E-mail : {main_student['email']}")
 
         st.markdown('<div class="section">2. Ajouter un ou plusieurs camarades</div>', unsafe_allow_html=True)
-        st.write("Saisissez les matricules des camarades, un matricule par ligne. Tous les participants d'une même demande doivent appartenir au même département. Pour un stage rémunéré, tous les participants doivent appartenir aux promotions autorisées.")
+        st.write("Saisissez les matricules des camarades, un matricule par ligne. Tous les participants d'une même demande doivent appartenir au même département. Pour un stage rémunéré, chaque participant doit être éligible selon les règles de son département.")
         pending_participants = []
         if pending_request:
             try: pending_participants = json.loads(pending_request.get("participants_json") or "[]")
@@ -2129,7 +2176,7 @@ if page == "Demande de stage":
             saved_record = pending_by_matricule.get(mk)
             if saved_record:
                 record.update({k: v for k, v in saved_record.items() if k in record})
-            if selected_stage_type == "Stage rémunéré" and norm_promo(record["promotion"]) not in PROMOTIONS_STAGE_REMUNERE:
+            if selected_stage_type == "Stage rémunéré" and not est_eligible_stage_remunere(record.get("departement"), record["promotion"]):
                 companion_errors.append(f"{record['nom']} {record['prenom']} ({record['promotion']}) n'est pas éligible au stage rémunéré.")
                 continue
             with sqlite3.connect(DB_FILE) as con_c:
