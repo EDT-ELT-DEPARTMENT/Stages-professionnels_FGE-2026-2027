@@ -1463,7 +1463,19 @@ def stage_dashboard_data(students_df, db_path, departement=None):
             "Demandeurs stage rémunéré": int(p_req["_mat"].nunique()) if not p_req.empty else 0,
             "Avis favorables Chef": fav_n,
             "Pourcentage favorable / éligibles": round(100 * fav_n / eligible_n, 2) if eligible_n else 0.0})
-    by_promo = pd.DataFrame(request_promo_rows)
+    # Schéma stable même lorsqu'un département ne possède aucun étudiant
+    # dans les promotions éligibles au stage rémunéré (cas possible pour TLC).
+    # Pandas Styler exige que toutes les colonnes indiquées dans subset existent.
+    by_promo = pd.DataFrame(
+        request_promo_rows,
+        columns=[
+            "Promotion",
+            "Étudiants éligibles",
+            "Demandeurs stage rémunéré",
+            "Avis favorables Chef",
+            "Pourcentage favorable / éligibles",
+        ],
+    )
 
     def list_export(frame, label):
         if frame.empty: return pd.DataFrame(columns=["Matricule", "Nom", "Prénom", "Promotion", "Date de demande", "Avis Chef", "Date avis Chef"])
@@ -1503,15 +1515,37 @@ def render_stage_dashboard(students_df, db_path, prefix, departement=None):
             css.append("background-color: #{:02x}{:02x}{:02x}; color: #17324d; font-weight: 600;".format(*rgb))
         return css
 
-    styled_by_promo = (
-        by_promo.style
-        .format({"Pourcentage favorable / éligibles": "{:.2f} %"})
-        .apply(_dashboard_cell_colors, low_rgb="eff6ff", high_rgb="93c5fd",
-               subset=["Étudiants éligibles", "Demandeurs stage rémunéré", "Avis favorables Chef"], axis=0)
-        .apply(_dashboard_cell_colors, low_rgb="f0fdf4", high_rgb="86efac",
-               subset=["Pourcentage favorable / éligibles"], axis=0)
-    )
-    st.dataframe(styled_by_promo, use_container_width=True, hide_index=True)
+    # Ne jamais demander à Pandas de styliser une colonne absente.
+    # Le tableau conserve son schéma même si le département sélectionné
+    # n'a aucune promotion éligible : dans ce cas il affiche simplement 0 ligne.
+    colonnes_bleues = [
+        col for col in ["Étudiants éligibles", "Demandeurs stage rémunéré", "Avis favorables Chef"]
+        if col in by_promo.columns
+    ]
+    colonnes_vertes = [
+        col for col in ["Pourcentage favorable / éligibles"]
+        if col in by_promo.columns
+    ]
+    styler = by_promo.style
+    if "Pourcentage favorable / éligibles" in by_promo.columns:
+        styler = styler.format({"Pourcentage favorable / éligibles": "{:.2f} %"})
+    if colonnes_bleues and not by_promo.empty:
+        styler = styler.apply(
+            _dashboard_cell_colors,
+            low_rgb="eff6ff",
+            high_rgb="93c5fd",
+            subset=colonnes_bleues,
+            axis=0,
+        )
+    if colonnes_vertes and not by_promo.empty:
+        styler = styler.apply(
+            _dashboard_cell_colors,
+            low_rgb="f0fdf4",
+            high_rgb="86efac",
+            subset=colonnes_vertes,
+            axis=0,
+        )
+    st.dataframe(styler, use_container_width=True, hide_index=True)
     st.caption("Le pourcentage est calculé uniquement pour les stages rémunérés : nombre de demandeurs ayant reçu un avis favorable du Chef de département ÷ nombre total d'étudiants éligibles dans le fichier source × 100. Les effectifs de demandeurs comptent les matricules distincts des demandeurs principaux et des camarades associés à une demande.")
     promo_sheets = {}
     for promo, part in eligible.groupby("Promotion", dropna=False):
