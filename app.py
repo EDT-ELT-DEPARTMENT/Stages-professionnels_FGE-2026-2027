@@ -9,8 +9,8 @@ from docx import Document
 from docx.shared import Cm, Pt, RGBColor
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.table import Table
-from docx.text.paragraph import Paragraph
+from docx.table import Table as DocxTable
+from docx.text.paragraph import Paragraph as DocxParagraph
 from docx.enum.table import WD_ALIGN_VERTICAL
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 import pandas as pd
@@ -20,7 +20,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 from reportlab.lib.units import cm
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+from reportlab.platypus import SimpleDocTemplate, Paragraph as RLParagraph, Spacer, Table as RLTable, TableStyle, PageBreak
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
@@ -391,9 +391,9 @@ def _segments_pages(doc):
 
 def _paragraphs_of(doc, el):
     if el.tag == qn("w:p"):
-        yield Paragraph(el, doc._body)
+        yield DocxParagraph(el, doc._body)
     elif el.tag == qn("w:tbl"):
-        yield from _iter_paragraphs(Table(el, doc._body))
+        yield from _iter_paragraphs(DocxTable(el, doc._body))
 
 
 def _cap_font(paragraph, cap):
@@ -451,7 +451,7 @@ def _marges_page_assiduite(doc, segs, idx_ass, table_el, vm, hm):
         sect_copy.remove(t)
     ppr = last.get_or_add_pPr() if hasattr(last, "get_or_add_pPr") else None
     if ppr is None:
-        ppr = Paragraph(last, doc._body)._p.get_or_add_pPr()
+        ppr = DocxParagraph(last, doc._body)._p.get_or_add_pPr()
     ppr.append(sect_copy)
     _marges_section(Section(sect_copy, doc.part), vm, hm)
 
@@ -1483,7 +1483,7 @@ def build_request_pdf(request_data, participants):
         value = arabic_display(value)
         # Évite qu'un &, < ou > présent dans les données casse le XML de Paragraph.
         selected_style = "ArabicCellFGE" if has_arabic and style == "CellFGE" else style
-        return Paragraph(html.escape(value).replace("\n", "<br/>"), styles[selected_style])
+        return RLParagraph(html.escape(value).replace("\n", "<br/>"), styles[selected_style])
 
     def table_style(header=False, font_size=7.5):
         commands = [
@@ -1516,7 +1516,7 @@ def build_request_pdf(request_data, participants):
         para(request_data.get("departement", DEPARTEMENT_ACTUEL), "SmallFGE"),
         para("ANNÉE UNIVERSITAIRE 2026-2027", "SmallFGE"),
     ]
-    header_table = Table([[logo_cell, header_text]], colWidths=[4.2*cm, usable_width-4.2*cm], hAlign="LEFT")
+    header_table = RLTable([[logo_cell, header_text]], colWidths=[4.2*cm, usable_width-4.2*cm], hAlign="LEFT")
     header_table.setStyle(TableStyle([
         ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
         ("ALIGN", (0,0), (0,0), "LEFT"),
@@ -1583,13 +1583,13 @@ def build_request_pdf(request_data, participants):
         [para("Programme détaillé du stage", "LabelFGE"),
          para(request_data.get("programme", "Non renseigné"))]
     ]
-    supervisor_table = Table(supervisor_rows, colWidths=[4.8*cm, usable_width-4.8*cm],
+    supervisor_table = RLTable(supervisor_rows, colWidths=[4.8*cm, usable_width-4.8*cm],
                              hAlign="LEFT")
     supervisor_table.setStyle(table_style())
     supervisor_table.setStyle(TableStyle([
         ("BACKGROUND",(0,0),(0,-1),colors.HexColor("#edf3f8"))
     ]))
-    supervisor_signature = Table(
+    supervisor_signature = RLTable(
         [
             [para("Signature de l'enseignant superviseur", "LabelFGE"), ""],
             [para("Nom et prénom :", "LabelFGE"), para(superviseur_affiche)],
@@ -1619,7 +1619,7 @@ def build_request_pdf(request_data, participants):
         ["Responsable", request_data.get("responsable",""), "Fonction", request_data.get("fonction","")],
     ]
     enterprise_widths = [3.0*cm, 8.0*cm, 3.2*cm, usable_width-14.2*cm]
-    enterprise_table = Table(
+    enterprise_table = RLTable(
         [[para(v, "LabelFGE" if j in (0,2) else "CellFGE") for j,v in enumerate(row)]
          for row in fields],
         colWidths=enterprise_widths, hAlign="LEFT"
@@ -1637,7 +1637,7 @@ def build_request_pdf(request_data, participants):
         ["Période", f'Du {request_data.get("debut","")} au {request_data.get("fin","")}'],
         ["Observations", request_data.get("observations","") or "—"],
     ]
-    details_table = Table(
+    details_table = RLTable(
         [[para(label, "LabelFGE"), para(value)] for label,value in details],
         colWidths=[4.2*cm, usable_width-4.2*cm], hAlign="LEFT"
     )
