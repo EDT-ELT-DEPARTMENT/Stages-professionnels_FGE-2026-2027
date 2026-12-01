@@ -331,8 +331,8 @@ def _table_assiduite(doc):
 
 # ───────────────────────── Mise en forme des trois documents ─────────────────────────
 # Interlignes (multiples de la ligne simple). Augmentez/diminuez ces valeurs pour ajuster.
-INTERLIGNE_CONVENTION = 1.16     # Convention de stage : interligne légèrement aéré
-INTERLIGNE_ATTESTATION = 1.22    # Attestation de stage : interligne légèrement aéré
+INTERLIGNE_CONVENTION = 1.05     # Convention : texte uniformisé à 10 pt et interligne régulier
+INTERLIGNE_ATTESTATION = 1.15    # Attestation : interligne légèrement augmenté
 
 
 def _niveau_assiduite(nb_jours):
@@ -342,13 +342,13 @@ def _niveau_assiduite(nb_jours):
     resserre progressivement pour rester sur UNE seule page A4.
     """
     if nb_jours <= 10:
-        return dict(line=1.20, titre=14, texte=9.5, tab=9.5, row=0.80, vm=1.0, hm=1.5, pad=50, after=4)
+        return dict(line=1.22, titre=14, texte=9.5, tab=9.5, row=0.74, vm=1.0, hm=1.5, pad=48, after=3)
     if nb_jours <= 15:
-        return dict(line=1.15, titre=14, texte=9, tab=9, row=0.68, vm=0.9, hm=1.4, pad=44, after=3)
+        return dict(line=1.18, titre=14, texte=9, tab=9, row=0.70, vm=0.9, hm=1.4, pad=44, after=2)
     if nb_jours <= 22:
-        return dict(line=1.10, titre=13, texte=8.5, tab=8.5, row=0.0, vm=0.7, hm=1.2, pad=34, after=2)
+        return dict(line=1.12, titre=13, texte=8.5, tab=8.5, row=0.0, vm=0.7, hm=1.2, pad=36, after=2)
     if nb_jours <= 30:
-        return dict(line=1.05, titre=12, texte=8, tab=8, row=0.0, vm=0.5, hm=1.0, pad=28, after=1)
+        return dict(line=1.06, titre=12, texte=8, tab=8, row=0.0, vm=0.5, hm=1.0, pad=28, after=1)
     return dict(line=1.00, titre=12, texte=7.5, tab=7, row=0.0, vm=0.4, hm=1.0, pad=24, after=1)
 
 
@@ -512,12 +512,40 @@ def _style_page_assiduite(doc, seg, niv):
             _cap_font(paragraph, cap)
 
 
-def _style_page_texte(doc, seg, interligne):
-    """Convention / attestation : on garde polices et contenu du modèle, on aère seulement l'interligne."""
+def _style_page_texte(doc, seg, interligne, taille_police=None, espace_apres=3):
+    """Aère les pages convention/attestation et uniformise la police du texte courant si demandé."""
     for el in seg:
         for paragraph in _paragraphs_of(doc, el):
             if paragraph.text.strip():
-                paragraph.paragraph_format.line_spacing = interligne
+                fmt = paragraph.paragraph_format
+                fmt.line_spacing = interligne
+                fmt.space_before = Pt(0)
+                fmt.space_after = Pt(espace_apres)
+                if taille_police is not None:
+                    for run in paragraph.runs:
+                        # Les titres intégrés dans des zones de texte/images du modèle ne sont pas touchés.
+                        run.font.size = Pt(taille_police)
+
+
+def _decaler_logo_assiduite_vers_droite(doc):
+    """Décale uniquement le premier logo ancré (page Assiduité) vers l'intérieur du cadre."""
+    try:
+        for anchor in doc.element.body.xpath(".//wp:anchor"):
+            picture = anchor.xpath(".//wp:docPr[@descr='png logo ar udl.png']")
+            if not picture:
+                continue
+            position = anchor.find(qn("wp:positionH"))
+            if position is None:
+                continue
+            offset = position.find(qn("wp:posOffset"))
+            if offset is None:
+                continue
+            # Premier logo du document = logo de l'Attestation d'assiduité.
+            offset.text = "90000"
+            return
+    except Exception:
+        # Ne pas bloquer la génération des documents si le modèle change de structure.
+        return
 
 
 def mise_en_forme_documents(doc, nb_jours=0):
@@ -528,6 +556,7 @@ def mise_en_forme_documents(doc, nb_jours=0):
     - Convention et attestation : mêmes polices et même contenu que le modèle, interligne
       légèrement augmenté et marges d'origine conservées.
     """
+    _decaler_logo_assiduite_vers_droite(doc)
     segs = _segments_pages(doc)
     table = _table_assiduite(doc)
     table_el = table._tbl if table is not None else None
@@ -551,9 +580,10 @@ def mise_en_forme_documents(doc, nb_jours=0):
         if i == idx_ass:
             _style_page_assiduite(doc, seg, niv)
         elif i == len(segs) - 1 and len(segs) >= 3:
-            _style_page_texte(doc, seg, INTERLIGNE_ATTESTATION)
+            _style_page_texte(doc, seg, INTERLIGNE_ATTESTATION, taille_police=9.5, espace_apres=2)
         else:
-            _style_page_texte(doc, seg, INTERLIGNE_CONVENTION)
+            # Convention : tous les paragraphes courants passent à 10 pt, sans toucher au titre graphique.
+            _style_page_texte(doc, seg, INTERLIGNE_CONVENTION, taille_police=10, espace_apres=1)
     if table is not None:
         _style_table_assiduite(table, niv)
     _marges_page_assiduite(doc, segs, idx_ass, table_el, niv["vm"], niv["hm"])
