@@ -331,8 +331,8 @@ def _table_assiduite(doc):
 
 # ───────────────────────── Mise en forme des trois documents ─────────────────────────
 # Interlignes (multiples de la ligne simple). Augmentez/diminuez ces valeurs pour ajuster.
-INTERLIGNE_CONVENTION = 1.22     # Convention de stage
-INTERLIGNE_ATTESTATION = 1.40    # Attestation de stage
+INTERLIGNE_CONVENTION = 1.16     # Convention de stage : interligne légèrement aéré
+INTERLIGNE_ATTESTATION = 1.22    # Attestation de stage : interligne légèrement aéré
 
 
 def _niveau_assiduite(nb_jours):
@@ -342,14 +342,14 @@ def _niveau_assiduite(nb_jours):
     resserre progressivement pour rester sur UNE seule page A4.
     """
     if nb_jours <= 10:
-        return dict(line=1.25, titre=14, texte=10.5, tab=10, row=0.80, vm=1.1, hm=1.6, pad=55, after=4)
+        return dict(line=1.20, titre=14, texte=9.5, tab=9.5, row=0.80, vm=1.0, hm=1.5, pad=50, after=4)
     if nb_jours <= 15:
-        return dict(line=1.20, titre=14, texte=10, tab=9.5, row=0.66, vm=1.0, hm=1.5, pad=48, after=3)
+        return dict(line=1.15, titre=14, texte=9, tab=9, row=0.68, vm=0.9, hm=1.4, pad=44, after=3)
     if nb_jours <= 22:
-        return dict(line=1.12, titre=13, texte=9, tab=9, row=0.0, vm=0.8, hm=1.3, pad=35, after=2)
+        return dict(line=1.10, titre=13, texte=8.5, tab=8.5, row=0.0, vm=0.7, hm=1.2, pad=34, after=2)
     if nb_jours <= 30:
-        return dict(line=1.05, titre=12, texte=8.5, tab=8, row=0.0, vm=0.6, hm=1.1, pad=28, after=1)
-    return dict(line=1.00, titre=12, texte=8, tab=7.5, row=0.0, vm=0.5, hm=1.0, pad=22, after=0)
+        return dict(line=1.05, titre=12, texte=8, tab=8, row=0.0, vm=0.5, hm=1.0, pad=28, after=1)
+    return dict(line=1.00, titre=12, texte=7.5, tab=7, row=0.0, vm=0.4, hm=1.0, pad=24, after=1)
 
 
 def _segments_pages(doc):
