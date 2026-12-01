@@ -60,19 +60,59 @@ if not TEACHERS_FILE.exists():
 DB_FILE = APP_DIR / "demandes_stages.db"
 CONVENTION_TEMPLATE = APP_DIR / "conventions.docx"
 SHEET_NAME = "Feuille1"
-DEPARTEMENTS_FGE = [
-    "Département d’électrotechnique",
-    "Département d’électronique",
-    "Département d’automatique",
-    "Département de télécommunications",
-]
-# Le fichier actuel des étudiants ne concerne que l'électrotechnique.
-DEPARTEMENT_ACTUEL = DEPARTEMENTS_FGE[0]
+DEPARTEMENT_ELT = "Département d’électrotechnique"
+DEPARTEMENT_TLC = "Département de Télécommunications"
+DEPARTEMENTS_FGE = [DEPARTEMENT_ELT, DEPARTEMENT_TLC]
+DEPARTEMENT_ACTUEL = DEPARTEMENT_ELT
+
+
+def _normaliser_libelle_source(value):
+    """Normalise un intitulé Excel pour comparer les colonnes et structures."""
+    import unicodedata
+    value = "" if value is None else str(value).strip()
+    value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+
+def _valeur_source(row, *aliases):
+    """Lit une valeur d'une ligne Excel en acceptant les variantes d'intitulés."""
+    if row is None:
+        return ""
+    try:
+        keys = list(row.index)
+    except Exception:
+        return ""
+    exact = {str(k).strip(): k for k in keys}
+    normalized = {_normaliser_libelle_source(k): k for k in keys}
+    for alias in aliases:
+        key = exact.get(str(alias).strip())
+        if key is None:
+            key = normalized.get(_normaliser_libelle_source(alias))
+        if key is not None:
+            value = clean_text(row.get(key, ""))
+            if value and value.casefold() not in {"nan", "none", "null"}:
+                return value
+    return ""
+
+
+def departement_depuis_source(row):
+    """Détermine le département depuis Structure, puis la filière/la promotion."""
+    structure = _valeur_source(row, "Structure", "Département", "Departement")
+    filiere = _valeur_source(row, "Libellé filière", "Libelle filiere", "Filière", "Filiere")
+    specialite = _valeur_source(row, "specialité", "Spécialité", "Specialite")
+    promotion = _valeur_source(row, "Promotion")
+    blob = _normaliser_libelle_source(" ".join((structure, filiere, specialite, promotion)))
+    if "telecommunication" in blob or "reseauxettelecommunications" in blob or "systemesdetelecommunications" in blob or re.search(r"TLC", promotion, re.I):
+        return DEPARTEMENT_TLC
+    if "electrotechnique" in blob or re.search(r"ELT|MCIL", promotion, re.I):
+        return DEPARTEMENT_ELT
+    # Compatibilité des anciennes lignes qui ne comportent pas encore Structure.
+    return DEPARTEMENT_ELT
 LOGO_CANDIDATES = [APP_DIR / "logo.PNG", APP_DIR / "logo.png", APP_DIR / "logo_fge.png", APP_DIR / "Logo.PNG", APP_DIR / "logo_fge.jpg", APP_DIR / "logo.jpg"]
 LOGO_FILE = next((p for p in LOGO_CANDIDATES if p.is_file()), None)
 
 PROMOTIONS_STAGE_REMUNERE = {
-    "M2CE", "M2ER", "M2RE", "M2ME", "M2RT", "M2ST",
+    "M2CE", "M2ER", "M2RE", "M2ME",
     "M1MCIL", "M2MCIL", "MCIL2", "MCIL3", "ING3EI", "ING3RSE",
     "ING4EI", "ING4RSE", "ING5RSE",
 }
@@ -139,6 +179,11 @@ def student_record(row):
         "wilaya_naissance": first_value(row, "Wilaya de naissance", "Wilaya de naissance.1"),
         "promotion": first_value(row, "Promotion"), "groupe": first_value(row, "Groupe"),
         "sous_groupe": first_value(row, "Sous groupe"),
+        # Les trois informations académiques proviennent directement du fichier officiel.
+        "filiere": _valeur_source(row, "Libellé filière", "Libelle filiere", "Filière", "Filiere"),
+        "specialite": _valeur_source(row, "specialité", "Spécialité", "Specialite"),
+        "structure": _valeur_source(row, "Structure", "Département", "Departement"),
+        "departement": departement_depuis_source(row),
         "adresse_domicile": first_value(row, "Adresse", "Adresse du domicile", "Adresse domicile"),
         "telephone": first_value(row, "N° de téléphone"),
         "email": first_value(row, "E-mail institutionnel", "email"),
@@ -146,6 +191,27 @@ def student_record(row):
         "conge_academique": first_value(row, "Congé académique"),
         "est_en_conge_academique": is_academic_leave(row.get("Congé académique", "")),
     }
+
+
+def enrich_student_from_official_source(student):
+    """Récupère filière, spécialité, structure et département depuis le classeur officiel.
+
+    Les informations personnelles déjà corrigées dans une demande sont conservées ;
+    les données de formation et le département restent ceux de la source officielle.
+    """
+    result = dict(student or {})
+    key = normalize_matricule(result.get("matricule", ""))
+    source_df = globals().get("students")
+    if key and isinstance(source_df, pd.DataFrame) and not source_df.empty:
+        found = source_df[source_df["_matricule_key"] == key]
+        if not found.empty:
+            official = student_record(found.iloc[0])
+            for field in ("filiere", "specialite", "structure", "departement", "promotion"):
+                if official.get(field):
+                    result[field] = official[field]
+    if not result.get("departement"):
+        result["departement"] = DEPARTEMENT_ACTUEL
+    return result
 
 @st.cache_data
 def load_permanent_teachers(path, modified_time):
@@ -634,11 +700,73 @@ def decode_promotion(promotion):
         annee = ANNEES_FR[m.group(1)]
         return {"inscrit": f"{annee} année Licence (MCIL)", "specialite": "Électrotechnique", "diplome_stage": "de licence",
                 "passage": f"en {annee} année MCIL en vue de l’obtention du diplôme de Licence en électrotechnique."}
+    # Promotions de Télécommunications (L1TLC, L2TLC, L3TLC, M1TLC, M2TLC, INGxTLC).
+    m = re.fullmatch(r"L([123])TLC", code)
+    if m:
+        annee = ANNEES_FR[m.group(1)]
+        return {"inscrit": f"{annee} année Licence", "specialite": "Télécommunications", "diplome_stage": "de licence",
+                "passage": f"en {annee} année Licence en Télécommunications."}
+    m = re.fullmatch(r"M([12])TLC", code)
+    if m:
+        annee = ANNEES_FR[m.group(1)]
+        return {"inscrit": f"{annee} année Master", "specialite": "Télécommunications", "diplome_stage": "de master",
+                "passage": f"en {annee} année Master en Télécommunications."}
+    m = re.fullmatch(r"ING([345])TLC", code)
+    if m:
+        annee = ANNEES_FR[m.group(1)]
+        return {"inscrit": f"{annee} année Ingénieur", "specialite": "Télécommunications", "diplome_stage": "d'ingénieur",
+                "passage": f"en {annee} année Ingénieur en Télécommunications."}
     return {"inscrit": promotion or "", "specialite": promotion or "", "diplome_stage": "de master",
             "passage": f"en vue de l’obtention du diplôme ({promotion})." if promotion else "en vue de l’obtention du diplôme."}
 
-def stage_passage_for_promotion(promotion):
-    """Fin de la phrase « Le stage concerne l'étudiant(e) … » selon la promotion."""
+def libelle_diplome_depuis_promotion(promotion):
+    """Libellé du diplôme préparé déduit du code de promotion."""
+    degree = decode_promotion(promotion).get("diplome_stage", "")
+    if degree == "de licence":
+        return "Licence"
+    if degree == "d'ingénieur":
+        return "Ingénieur"
+    if degree == "de master":
+        return "Master"
+    return "Diplôme en cours de préparation"
+
+
+def informations_formation_etudiant(student):
+    """Construit les mentions académiques depuis la ligne source de l'étudiant."""
+    student = student or {}
+    promotion = student.get("promotion", "")
+    info = decode_promotion(promotion)
+    filiere = str(student.get("filiere", "") or "").strip()
+    specialite = str(student.get("specialite", "") or "").strip()
+    structure = str(student.get("structure", "") or "").strip()
+    departement = str(student.get("departement", "") or "").strip() or DEPARTEMENT_ACTUEL
+    if filiere:
+        info["filiere"] = filiere
+    else:
+        info["filiere"] = "Électrotechnique" if departement == DEPARTEMENT_ELT else "Télécommunications"
+    if specialite:
+        info["specialite"] = specialite
+    if structure:
+        info["structure"] = structure
+    else:
+        info["structure"] = departement
+    # La phrase d'inscription cite d'abord le niveau puis la filière et la spécialité réelles.
+    niveau = info.get("inscrit", promotion or "")
+    filiere_phrase = info["filiere"]
+    if specialite and _normaliser_libelle_source(specialite) != _normaliser_libelle_source(filiere_phrase):
+        formation = f"{filiere_phrase}, spécialité {specialite}"
+    else:
+        formation = filiere_phrase
+    info["passage"] = f"en {niveau.lower()} en vue de l’obtention du diplôme préparé en {formation}."
+    info["formation"] = formation
+    info["departement"] = departement
+    return info
+
+
+def stage_passage_for_promotion(promotion, student=None):
+    """Fin de la phrase « Le stage concerne l'étudiant(e) … » selon la source étudiante."""
+    if student:
+        return informations_formation_etudiant(student)["passage"]
     return decode_promotion(promotion)["passage"]
 
 def _iter_paragraphs(container):
@@ -649,10 +777,10 @@ def _iter_paragraphs(container):
             for cell in row.cells:
                 yield from _iter_paragraphs(cell)
 
-def fix_stage_passage(doc, full_name, promotion):
+def fix_stage_passage(doc, full_name, promotion, student=None):
     """Réécrit la fin du paragraphe « Le stage concerne l'étudiant(e) … » avec l'année et la spécialité exactes."""
     nbsp = "\xa0"
-    passage = stage_passage_for_promotion(promotion)
+    passage = stage_passage_for_promotion(promotion, student=student)
     for paragraph in _iter_paragraphs(doc):
         found = re.search(r"Le stage concerne l.étudiant\(e\)", paragraph.text)
         if not found:
@@ -666,9 +794,9 @@ def fix_stage_passage(doc, full_name, promotion):
         else:
             paragraph.text = new_text
 
-def fix_attestation_inscription(doc, promotion):
+def fix_attestation_inscription(doc, promotion, student=None):
     """Attestation de stage : « Inscrit (e) en <année> en vue de l'obtention du diplôme …, à la Faculté de Génie Electrique … »."""
-    passage = stage_passage_for_promotion(promotion).rstrip(".")
+    passage = stage_passage_for_promotion(promotion, student=student).rstrip(".")
     for paragraph in _iter_paragraphs(doc):
         found = re.match(r"^(\s*)Inscrit\s*\(e\)\s+à la Faculté de Génie Electrique de l.Université de Sidi Bel Abbes(.*)$",
                          paragraph.text, flags=re.S)
@@ -694,7 +822,7 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
         raise FileNotFoundError("Le modèle conventions.docx est absent du dépôt GitHub.")
     doc = Document(str(CONVENTION_TEMPLATE))
     r = request_data
-    s = student or {}
+    s = enrich_student_from_official_source(student or {})
     nb_jours_assiduite = remplir_tableau_assiduite(doc, r.get("date_debut", ""), r.get("date_fin", ""))
     nom, prenom = s.get("nom", "") or "", s.get("prenom", "") or ""
     full_name = f"{nom} {prenom}".strip()
@@ -705,7 +833,10 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
     domicile = s.get("adresse_domicile") or ""
     matricule = s.get("matricule") or ""
     promotion = s.get("promotion") or r.get("promotion", "")
-    info = decode_promotion(promotion)
+    info = informations_formation_etudiant(s)
+    filiere = info.get("filiere", "")
+    specialite = info.get("specialite", "")
+    structure = info.get("structure", "")
     replacements = {
         "ablasaoudi99@gmail.com": s.get("email", ""),
         "666187646": s.get("telephone", ""),
@@ -717,8 +848,18 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
         "Adresse\xa0: Hassi Messaoud-Ouargla": f"Adresse : {domicile}",
         "2025-2026": "2026-2027",
         "2 éme année Licence": info["inscrit"],
-        "Electrotechnique": "Electrotechnique",
-        "MCIL Electrotechnique": info["specialite"],
+        "MCIL Electrotechnique": specialite or filiere,
+        "«Filière»": filiere,
+        "«Libellé filière»": filiere,
+        "«Spécialité»": specialite,
+        "«Structure»": structure,
+        "«Département»": info.get("departement", r.get("departement", DEPARTEMENT_ACTUEL)),
+        "Electrotechnique": specialite or filiere,
+        "electrotechnique": specialite or filiere,
+        "Électrotechnique": specialite or filiere,
+        "électrotechnique": specialite or filiere,
+        "Département d’électrotechnique": structure,
+        "Département de Télécommunications": structure,
         # Article 2 : le diplôme dépend du cycle (ingénieur / master / licence).
         "obtention de diplôme de master": f"obtention de diplôme {info['diplome_stage']}",
         # Date de signature de la convention : date réelle de génération du document.
@@ -745,8 +886,8 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
                 for cell in row.cells:
                     walk_paragraphs(cell)
     walk_paragraphs(doc)
-    fix_stage_passage(doc, full_name, promotion)
-    fix_attestation_inscription(doc, promotion)
+    fix_stage_passage(doc, full_name, promotion, student=s)
+    fix_attestation_inscription(doc, promotion, student=s)
 
     # Identifier explicitement la nature du stage dans le dossier documentaire
     # généré par le Chef de département (un fichier regroupant les formulaires).
@@ -821,6 +962,12 @@ def build_visit_document(data):
         "«Niveau»": data.get("niveau", ""),
         "«Diplome_Préparé»": data.get("diplome_prepare", ""),
         "«Spécialité»": data.get("specialite", ""),
+        "«Filière»": data.get("filiere", ""),
+        "«Libellé_filière»": data.get("filiere", ""),
+        "«Structure»": data.get("structure", ""),
+        "«Département»": data.get("departement", ""),
+        "Département d’électrotechnique": data.get("structure", "") or data.get("departement", ""),
+        "Electrotechnique": data.get("specialite", "") or data.get("filiere", ""),
         "«Date_de_début_de_Stage»": data.get("date_debut", ""),
         "«Date_de_fin_de_Stage_»": data.get("date_fin", ""),
     }
@@ -874,6 +1021,7 @@ def init_db():
             "adresse_domicile": "TEXT", "ccp_number": "TEXT", "cheque_barre": "BLOB",
             "enseignant_superviseur": "TEXT", "programme_stage": "TEXT",
             "niveau": "TEXT", "diplome_prepare": "TEXT", "specialite": "TEXT",
+            "filiere": "TEXT", "structure": "TEXT",
             "visite_docx": "BLOB", "visite_date_generation": "TEXT",
             "chef_avis": "TEXT", "chef_avis_date": "TEXT", "chef_observation": "TEXT",
             "signed_upload_date": "TEXT",
@@ -1053,22 +1201,23 @@ def reference_demande(demande_id, type_demande="Stage rémunéré"):
     return f"{prefix}-{int(demande_id):05d}"
 
 
-def visites_export_df(con):
+def visites_export_df(con, departement=None):
     """Export administratif détaillé : une ligne par demande de visite."""
     rows = con.execute("""SELECT id,date_soumission,departement,matricule,nom,prenom,nom_arabe,prenom_arabe,
-        promotion,niveau,diplome_prepare,specialite,date_naissance,lieu_naissance,telephone,email,
+        promotion,niveau,diplome_prepare,filiere,specialite,structure,date_naissance,lieu_naissance,telephone,email,
         entreprise,wilaya_entreprise,date_debut,date_fin,statut,chef_avis,chef_avis_date,chef_observation,
         visite_date_generation,visite_docx IS NOT NULL
-        FROM demandes WHERE type_demande='Visite en entreprise' ORDER BY id DESC""").fetchall()
+        FROM demandes WHERE type_demande='Visite en entreprise'
+        AND (? IS NULL OR COALESCE(departement, ?) = ?) ORDER BY id DESC""", (departement, DEPARTEMENT_ELT, departement)).fetchall()
     columns = ["id","date_soumission","departement","matricule","nom","prenom","nom_arabe","prenom_arabe",
-        "promotion","niveau","diplome_prepare","specialite","date_naissance","lieu_naissance","telephone","email",
+        "promotion","niveau","diplome_prepare","filiere","specialite","structure","date_naissance","lieu_naissance","telephone","email",
         "entreprise","wilaya_entreprise","date_debut","date_fin","statut","chef_avis","chef_avis_date",
         "chef_observation","visite_date_generation","document_genere"]
     df = pd.DataFrame(rows, columns=columns)
     if df.empty:
         return pd.DataFrame(columns=["Référence", "Date de dépôt", "Matricule", "Nom", "Prénom",
             "Nom (arabe)", "Prénom (arabe)", "Nom et prénom (arabe)", "Promotion",
-            "Niveau", "Diplôme préparé", "Spécialité", "Date de naissance", "Lieu de naissance", "Téléphone",
+            "Département", "Niveau", "Diplôme préparé", "Filière", "Spécialité", "Structure", "Date de naissance", "Lieu de naissance", "Téléphone",
             "E-mail", "Entreprise", "Wilaya de l'entreprise", "Début de visite", "Fin de visite", "Statut",
             "Avis du Chef de département", "Date de décision", "Observation du Chef", "Document Visite.docx généré le",
             "Document Word disponible"])
@@ -1091,9 +1240,9 @@ def visites_export_df(con):
             df["prenom_arabe"] = df["matricule"].map(lambda m: _source_arabe(m, "الإسم"))
 
     df.insert(0, "Référence", df["id"].apply(lambda x: reference_demande(x, "Visite en entreprise")))
-    df = df.rename(columns={"date_soumission":"Date de dépôt", "matricule":"Matricule", "nom":"Nom", "prenom":"Prénom",
+    df = df.rename(columns={"date_soumission":"Date de dépôt", "departement":"Département", "matricule":"Matricule", "nom":"Nom", "prenom":"Prénom",
         "nom_arabe":"Nom (arabe)", "prenom_arabe":"Prénom (arabe)", "promotion":"Promotion", "niveau":"Niveau",
-        "diplome_prepare":"Diplôme préparé", "specialite":"Spécialité", "date_naissance":"Date de naissance",
+        "diplome_prepare":"Diplôme préparé", "filiere":"Filière", "specialite":"Spécialité", "structure":"Structure", "date_naissance":"Date de naissance",
         "lieu_naissance":"Lieu de naissance", "telephone":"Téléphone", "email":"E-mail", "entreprise":"Entreprise",
         "wilaya_entreprise":"Wilaya de l'entreprise", "date_debut":"Début de visite", "date_fin":"Fin de visite",
         "statut":"Statut", "chef_avis":"Avis du Chef de département", "chef_avis_date":"Date de décision",
@@ -1113,7 +1262,7 @@ def visites_export_df(con):
     colonnes[insertion:insertion] = ["Nom (arabe)", "Prénom (arabe)", "Nom et prénom (arabe)"]
     df = df[colonnes]
     df["Document Word disponible"] = df["Document Word disponible"].map(lambda v: "Oui" if bool(v) else "Non")
-    return df.drop(columns=["id", "departement"], errors="ignore")
+    return df.drop(columns=["id"], errors="ignore")
 
 
 def dossiers_export_df(con, where="", params=(), include_ccp=True):
@@ -1162,7 +1311,7 @@ XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 SITUATION_ORDER = ["Avis favorable", "En instance", "Avis défavorable", "Document signé non reçu"]
 
-def demandeurs_situation_df(con):
+def demandeurs_situation_df(con, departement=None):
     """Tous les demandeurs de stage (un par étudiant et par demande) avec leur situation, leur avis et l'observation.
 
     Situations : « Document signé non reçu » (l'étudiant n'a pas encore déposé sa demande signée),
@@ -1174,7 +1323,8 @@ def demandeurs_situation_df(con):
             TRIM(COALESCE(d.vice_dean_avis, '')), d.vice_dean_date, d.vice_dean_comment
         FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
         WHERE COALESCE(r.type_demande, 'Stage rémunéré') IN ('Stage rémunéré','Stage non rémunéré')
-        ORDER BY r.id DESC, d.id""").fetchall()
+          AND (? IS NULL OR COALESCE(r.departement, ?) = ?)
+        ORDER BY r.id DESC, d.id""", (departement, DEPARTEMENT_ELT, departement)).fetchall()
     out = []
     for r in rows:
         signed, docs, avis = bool(r[13]), bool(r[14]), r[15]
@@ -1214,7 +1364,7 @@ def dfs_to_excel_bytes(sheets):
                 ws.column_dimensions[ws.cell(row=1, column=idx).column_letter].width = min(max(12, longest + 2), 60)
     return buf.getvalue()
 
-def stage_dashboard_data(students_df, db_path):
+def stage_dashboard_data(students_df, db_path, departement=None):
     """Construit les indicateurs à partir du fichier étudiant et des demandes enregistrées.
 
     Les effectifs éligibles proviennent du fichier source officiel. Les demandeurs et
@@ -1222,6 +1372,9 @@ def stage_dashboard_data(students_df, db_path):
     fois un étudiant qui possède plusieurs lignes de demande.
     """
     eligible = students_df.copy()
+    eligible["_departement_source"] = eligible.apply(departement_depuis_source, axis=1)
+    if departement:
+        eligible = eligible[eligible["_departement_source"] == departement].copy()
     # Les étudiants marqués OUI dans « Congé académique » sont exclus de
     # tous les effectifs et exports d'éligibilité.
     if "Congé académique" in eligible.columns:
@@ -1232,13 +1385,19 @@ def stage_dashboard_data(students_df, db_path):
     eligible["Nom"] = eligible["Nom"].apply(clean_text)
     eligible["Prénom"] = eligible["Prénom"].apply(clean_text)
     eligible = eligible.drop_duplicates("Matricule")
-    eligible["Département"] = DEPARTEMENT_ACTUEL
+    eligible["Département"] = eligible["_departement_source"]
 
     try:
         with sqlite3.connect(db_path) as con:
-            requests = pd.read_sql_query("""SELECT id, matricule, nom, prenom, promotion, type_demande,
-                date_soumission, statut, chef_avis, chef_avis_date, signed_upload_date, participants_json
-                FROM demandes ORDER BY id DESC""", con)
+            if departement:
+                requests = pd.read_sql_query("""SELECT id, matricule, nom, prenom, promotion, type_demande,
+                    date_soumission, statut, chef_avis, chef_avis_date, signed_upload_date, participants_json
+                    FROM demandes WHERE COALESCE(departement, ?) = ? ORDER BY id DESC""", con,
+                    params=(DEPARTEMENT_ELT, departement))
+            else:
+                requests = pd.read_sql_query("""SELECT id, matricule, nom, prenom, promotion, type_demande,
+                    date_soumission, statut, chef_avis, chef_avis_date, signed_upload_date, participants_json
+                    FROM demandes ORDER BY id DESC""", con)
     except Exception:
         requests = pd.DataFrame(columns=["id", "matricule", "nom", "prenom", "promotion", "type_demande", "date_soumission", "statut", "chef_avis", "chef_avis_date", "signed_upload_date"])
 
@@ -1316,8 +1475,8 @@ def stage_dashboard_data(students_df, db_path):
     return eligible, indicators, by_promo, list_export(remunerated, "Stage rémunéré"), list_export(nonrem, "Stage non rémunéré"), list_export(visits, "Visite"), favorable_pct, favorable_count, total_eligible, len(nonrem_mats), len(visit_mats)
 
 
-def render_stage_dashboard(students_df, db_path, prefix):
-    eligible, indicators, by_promo, remunerated_list, nonrem_list, visits_list, pct, fav_n, total_n, nonrem_n, visits_n = stage_dashboard_data(students_df, db_path)
+def render_stage_dashboard(students_df, db_path, prefix, departement=None):
+    eligible, indicators, by_promo, remunerated_list, nonrem_list, visits_list, pct, fav_n, total_n, nonrem_n, visits_n = stage_dashboard_data(students_df, db_path, departement=departement)
     st.markdown("### 📊 Tableau de bord — stages et visites")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Étudiants éligibles au stage rémunéré", f"{total_n:,}".replace(",", " "))
@@ -1685,18 +1844,14 @@ with st.sidebar:
 
 if page == "Demande de stage":
     st.markdown('<div class="section">1. Département et identification du demandeur principal</div>', unsafe_allow_html=True)
-    # Liste déroulante informative et verrouillée : la base étudiante disponible est ELT uniquement.
     if LOGO_FILE:
         logo_col, dept_col = st.columns([2, 5], vertical_alignment="center")
         with logo_col:
             st.image(str(LOGO_FILE), width=240)
         with dept_col:
-            st.selectbox("Département", options=DEPARTEMENTS_FGE, index=0, disabled=True,
-                         help="Le fichier des étudiants disponible concerne actuellement le département d’électrotechnique.")
+            st.info("Le département, la filière et la spécialité sont déterminés automatiquement à partir du matricule et du fichier officiel des étudiants.")
     else:
-        st.selectbox("Département", options=DEPARTEMENTS_FGE, index=0, disabled=True,
-                     help="Le fichier des étudiants disponible concerne actuellement le département d’électrotechnique.")
-    st.caption("Département sélectionné automatiquement : Département d’électrotechnique")
+        st.info("Le département, la filière et la spécialité sont déterminés automatiquement à partir du matricule et du fichier officiel des étudiants.")
     matricule = st.text_input("Votre matricule étudiant", key="main_matricule",
                               placeholder="Saisissez votre matricule officiel")
     main_student = None
@@ -1705,6 +1860,7 @@ if page == "Demande de stage":
         if found.empty: st.error("Matricule introuvable dans le fichier source.")
         else:
             main_student = student_record(found.iloc[0])
+            st.success(f"Département : {main_student.get('departement', DEPARTEMENT_ACTUEL)} | Filière : {main_student.get('filiere') or '—'} | Spécialité : {main_student.get('specialite') or '—'}")
             if main_student.get("est_en_conge_academique"):
                 st.error("⛔ Votre dossier indique un congé académique (Congé académique : OUI). Vous ne pouvez pas déposer une demande de stage ou de visite pendant cette période. Veuillez contacter l'administration si cette information est incorrecte.")
                 st.stop()
@@ -1735,7 +1891,7 @@ if page == "Demande de stage":
                     st.write(f"**Référence :** {reference_demande(latest_stage[0], latest_stage[1])} | **Entreprise :** {latest_stage[2] or '—'}")
                     st.download_button("⬇️ Télécharger les trois documents (Attestation d’assiduité, Convention de stage et Attestation de stage)",
                         bytes(latest_stage[4]),
-                        f"Documents_{reference_demande(latest_stage[0], latest_stage[1])}_{normalize_matricule(main_student['matricule'])}.docx",
+                        f"Documents_{'TLC' if main_student.get('departement') == DEPARTEMENT_TLC else 'ELT'}_{reference_demande(latest_stage[0], latest_stage[1])}_{normalize_matricule(main_student['matricule'])}.docx",
                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                         key=f"student_stage_bundle_{latest_stage[0]}_{normalize_matricule(main_student['matricule'])}",
                         use_container_width=True)
@@ -1897,7 +2053,7 @@ if page == "Demande de stage":
             st.write(f"Téléphone : {main_student['telephone']} | E-mail : {main_student['email']}")
 
         st.markdown('<div class="section">2. Ajouter un ou plusieurs camarades</div>', unsafe_allow_html=True)
-        st.write("Saisissez les matricules des camarades, un matricule par ligne. Pour un stage rémunéré, tous les participants doivent appartenir aux promotions autorisées.")
+        st.write("Saisissez les matricules des camarades, un matricule par ligne. Tous les participants d'une même demande doivent appartenir au même département. Pour un stage rémunéré, tous les participants doivent appartenir aux promotions autorisées.")
         pending_participants = []
         if pending_request:
             try: pending_participants = json.loads(pending_request.get("participants_json") or "[]")
@@ -1927,6 +2083,12 @@ if page == "Demande de stage":
                 companion_errors.append(f"Matricule introuvable : {mk}")
                 continue
             record = student_record(match.iloc[0])
+            if record.get("departement") != main_student.get("departement"):
+                companion_errors.append(
+                    f"{record['nom']} {record['prenom']} ({mk}) appartient au département « {record.get('departement')} » ; "
+                    f"la demande principale appartient au département « {main_student.get('departement')} ». Les demandes ELT et TLC doivent rester séparées."
+                )
+                continue
             if record.get("est_en_conge_academique"):
                 companion_errors.append(f"{record['nom']} {record['prenom']} ({mk}) est en congé académique et ne peut pas participer à cette demande.")
                 continue
@@ -1979,7 +2141,10 @@ if page == "Demande de stage":
             "Nom arabe": p.get("nom_arabe", ""), "Prénom arabe": p.get("prenom_arabe", ""),
             "Date de naissance": p.get("date_naissance", ""), "Lieu de naissance": p.get("lieu_naissance", ""),
             "Adresse domicile": p.get("adresse_domicile", ""),
-            "Promotion": p["promotion"], "Groupe": p["groupe"], "Sous-groupe": p["sous_groupe"]
+            "Promotion": p["promotion"], "Filière": p.get("filiere", ""),
+            "Spécialité": p.get("specialite", ""), "Structure": p.get("structure", ""),
+            "Département": p.get("departement", DEPARTEMENT_ACTUEL),
+            "Groupe": p["groupe"], "Sous-groupe": p["sous_groupe"]
         } for p in participants]), use_container_width=True, hide_index=True)
 
         st.markdown('<div class="section">4. Informations sur l’entreprise et le stage</div>', unsafe_allow_html=True)
@@ -2063,7 +2228,7 @@ if page == "Demande de stage":
                 main_key_ = normalize_matricule(main_student["matricule"])
                 main_ccp = ccp_by_key.get(main_key_, "")  # colonnes historiques de `demandes` = demandeur principal
                 main_cheque = sqlite3.Binary(cheque_by_key[main_key_]) if cheque_by_key.get(main_key_) else None
-                req = {"departement": DEPARTEMENT_ACTUEL,
+                req = {"departement": main_student.get("departement", DEPARTEMENT_ACTUEL),
                        "entreprise":entreprise.strip(),"secteur":"","adresse":adresse.strip(),
                        "wilaya":wilaya.strip(),"tel_ent":tel_ent.strip(),"email_ent":email_ent.strip(),
                        "responsable":responsable.strip(),"fonction":fonction.strip(),"sujet":"",
@@ -2114,6 +2279,11 @@ if page == "Demande de stage":
                             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (values[-1], values[0], main_student["matricule"], *values[1:30], selected_stage_type, values[30], "En attente du document signé", main_ccp, main_cheque, main_student.get("adresse_domicile", "")))
                         rid = cur.lastrowid
+                    # Filière, spécialité et structure sont conservées avec la demande ;
+                    # elles sont relues depuis le fichier officiel lors d'une régénération.
+                    con.execute("UPDATE demandes SET filiere=?, specialite=?, structure=?, departement=? WHERE id=?",
+                        (main_student.get("filiere", ""), main_student.get("specialite", ""),
+                         main_student.get("structure", ""), main_student.get("departement", DEPARTEMENT_ACTUEL), rid))
                     # Dossiers individuels : un CCP et un chèque barré par étudiant.
                     save_dossiers(con, rid, participants, cheque_by_key)
                     # Les trois documents institutionnels sont générés dès la demande,
@@ -2126,12 +2296,16 @@ if page == "Demande de stage":
                         "date_debut": req["debut"],
                         "date_fin": req["fin"],
                         "type_demande": selected_stage_type,
+                        "departement": main_student.get("departement", DEPARTEMENT_ACTUEL),
+                        "filiere": main_student.get("filiere", ""),
+                        "specialite": main_student.get("specialite", ""),
+                        "structure": main_student.get("structure", ""),
                     }
                     for participant in participants:
                         participant_key = normalize_matricule(participant.get("matricule", ""))
                         if not participant_key:
                             continue
-                        participant_doc = dict(participant)
+                        participant_doc = enrich_student_from_official_source(dict(participant))
                         participant_doc.setdefault("adresse_domicile", main_student.get("adresse_domicile", "")
                             if participant_key == normalize_matricule(main_student.get("matricule", "")) else "")
                         bundle = build_three_stage_documents(request_for_docs, participant_doc, len(participants))
@@ -2219,8 +2393,9 @@ if page == "Demande de stage":
             v_birth = vc1.text_input("Date de naissance *", value=(visit_pending or {}).get("date_naissance", main_student.get("date_naissance", "")), placeholder="JJ/MM/AAAA")
             v_birth_place = vc2.text_input("Lieu de naissance *", value=(visit_pending or {}).get("lieu_naissance", main_student.get("lieu_naissance", "")))
             v_niveau = vc1.text_input("Niveau *", value=(visit_pending or {}).get("niveau", main_student.get("promotion", "")))
-            v_diploma = vc2.text_input("Diplôme préparé *", value="Licence" if norm_promo(main_student.get("promotion","")).startswith(("L","MCIL")) else "Master / Ingénieur")
-            v_speciality = st.text_input("Spécialité *", value=(visit_pending or {}).get("specialite") or ("Électrotechnique" if "ELT" in norm_promo(main_student.get("promotion","")) or "MCIL" in norm_promo(main_student.get("promotion","")) else ""))
+            v_diploma = vc2.text_input("Diplôme préparé *", value=(visit_pending or {}).get("diplome_prepare") or libelle_diplome_depuis_promotion(main_student.get("promotion", "")))
+            v_speciality = st.text_input("Spécialité *", value=(visit_pending or {}).get("specialite") or main_student.get("specialite", ""))
+            st.caption(f"Filière : {main_student.get('filiere') or '—'} | Structure : {main_student.get('structure') or main_student.get('departement', '—')}")
             st.markdown("**Entreprise d'accueil et période de visite**")
             ve1, ve2 = st.columns(2)
             v_ent = ve1.text_input("Dénomination de l'entreprise *", value=(visit_pending or {}).get("entreprise", ""))
@@ -2250,7 +2425,11 @@ if page == "Demande de stage":
                     "nom": v_nom.strip(), "prenom": v_prenom.strip(),
                     "date_naissance": v_birth.strip(), "lieu_naissance": v_birth_place.strip(),
                     "niveau": v_niveau.strip(), "diplome_prepare": v_diploma.strip(),
-                    "specialite": v_speciality.strip(), "entreprise": v_ent.strip(),
+                    "specialite": v_speciality.strip(),
+                    "filiere": main_student.get("filiere", ""),
+                    "structure": main_student.get("structure", ""),
+                    "departement": main_student.get("departement", DEPARTEMENT_ACTUEL),
+                    "entreprise": v_ent.strip(),
                     "wilaya_entreprise": v_wilaya.strip(),
                     "date_debut": v_start.strftime("%d/%m/%Y"),
                     "date_fin": v_end.strftime("%d/%m/%Y"),
@@ -2264,12 +2443,13 @@ if page == "Demande de stage":
                     with sqlite3.connect(DB_FILE) as con:
                         if visit_pending:
                             visit_id = int(visit_pending["id"])
-                            con.execute("""UPDATE demandes SET nom=?,prenom=?,date_naissance=?,lieu_naissance=?,
+                            con.execute("""UPDATE demandes SET departement=?,filiere=?,structure=?,nom=?,prenom=?,date_naissance=?,lieu_naissance=?,
                                 entreprise=?,wilaya_entreprise=?,date_debut=?,date_fin=?,niveau=?,diplome_prepare=?,
                                 specialite=?,visite_docx=?,visite_date_generation=?,signed_pdf=NULL,signed_upload_date=NULL,
                                 chef_avis=NULL,chef_avis_date=NULL,chef_observation=NULL,
                                 statut='Document de visite à signer' WHERE id=? AND type_demande='Visite en entreprise'""",
-                                (visit_data["nom"], visit_data["prenom"], visit_data["date_naissance"], visit_data["lieu_naissance"],
+                                (visit_data["departement"], visit_data["filiere"], visit_data["structure"],
+                                 visit_data["nom"], visit_data["prenom"], visit_data["date_naissance"], visit_data["lieu_naissance"],
                                  visit_data["entreprise"], visit_data["wilaya_entreprise"], v_start.isoformat(), v_end.isoformat(),
                                  visit_data["niveau"], visit_data["diplome_prepare"], visit_data["specialite"], sqlite3.Binary(visit_docx),
                                  generation_dt.isoformat(timespec="minutes"), visit_id))
@@ -2278,11 +2458,12 @@ if page == "Demande de stage":
                             con.execute("DELETE FROM autorisations_modification WHERE demande_id=?", (visit_id,))
                         else:
                             cur = con.execute("""INSERT INTO demandes
-                                (date_soumission,matricule,nom,prenom,promotion,date_naissance,lieu_naissance,
+                                (date_soumission,departement,filiere,structure,matricule,nom,prenom,promotion,date_naissance,lieu_naissance,
                                  entreprise,wilaya_entreprise,date_debut,date_fin,type_demande,participants_json,
                                  statut,niveau,diplome_prepare,specialite,visite_docx,visite_date_generation)
-                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                                (generation_dt.isoformat(timespec="seconds"), main_student["matricule"],
+                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                (generation_dt.isoformat(timespec="seconds"), visit_data["departement"],
+                                 visit_data["filiere"], visit_data["structure"], main_student["matricule"],
                                  visit_data["nom"], visit_data["prenom"], main_student["promotion"],
                                  visit_data["date_naissance"], visit_data["lieu_naissance"], visit_data["entreprise"],
                                  visit_data["wilaya_entreprise"], v_start.isoformat(), v_end.isoformat(),
@@ -2299,7 +2480,7 @@ if page == "Demande de stage":
             visit_id = int(st.session_state["last_visit_id"])
             st.download_button("⬇️ Télécharger le document officiel Visite.docx (déjà renseigné)",
                 data=st.session_state["last_visit_docx"],
-                file_name=f"Visite_FGE_VIS-{visit_id:05d}.docx",
+                file_name=f"Visite_{'TLC' if main_student.get('departement') == DEPARTEMENT_TLC else 'ELT'}_VIS-{visit_id:05d}.docx",
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 use_container_width=True)
             st.caption("Date de génération automatiquement inscrite dans le document. Vous pouvez télécharger le document sans attendre l'avis du Chef de département.")
@@ -2327,19 +2508,21 @@ elif page == "Administration":
     if not expected:
         st.warning("Configurez ADMIN_PASSWORD dans les secrets Streamlit.")
     elif pwd and pwd == expected:
-        render_stage_dashboard(students, DB_FILE, "admin")
+        departement_admin = st.selectbox("Département à afficher", DEPARTEMENTS_FGE, key="admin_department_filter")
+        render_stage_dashboard(students, DB_FILE, "admin", departement=departement_admin)
         st.divider()
         with sqlite3.connect(DB_FILE) as con:
-            data = pd.read_sql_query("""SELECT id,date_soumission,departement,matricule,nom,prenom,nom_arabe,prenom_arabe,promotion,
+            data = pd.read_sql_query("""SELECT id,date_soumission,departement,filiere,specialite,structure,matricule,nom,prenom,nom_arabe,prenom_arabe,promotion,
                 wilaya_residence,ville_naissance,wilaya_naissance,date_naissance,lieu_naissance,enseignant_superviseur,programme_stage,
-                entreprise,sujet_stage,type_demande,statut,signed_upload_date,chef_avis,chef_avis_date,participants_json FROM demandes ORDER BY id DESC""",con)
+                entreprise,sujet_stage,type_demande,statut,signed_upload_date,chef_avis,chef_avis_date,participants_json FROM demandes
+                WHERE COALESCE(departement, ?) = ? ORDER BY id DESC""",con, params=(DEPARTEMENT_ELT, departement_admin))
         st.metric("Nombre total de demandes",len(data))
         st.caption("Historique global : toutes les demandes enregistrées (stages et visites), y compris celles dont le document signé n'a pas encore été téléversé.")
 
         # Liste administrative distincte des demandeurs de visite en entreprise.
         st.markdown("### 📋 Liste des demandeurs de visite en entreprise (Excel)")
         with sqlite3.connect(DB_FILE) as con_vis_admin:
-            visites_admin_df = visites_export_df(con_vis_admin)
+            visites_admin_df = visites_export_df(con_vis_admin, departement_admin)
         st.metric("Nombre de demandes de visite en entreprise", int(len(visites_admin_df)))
         if visites_admin_df.empty:
             st.info("Aucune demande de visite en entreprise n'est actuellement enregistrée.")
@@ -2348,7 +2531,7 @@ elif page == "Administration":
             st.download_button(
                 "📊 Télécharger la liste des demandeurs de visite (Excel)",
                 data=df_to_excel_bytes(visites_admin_df, "Demandeurs de visite"),
-                file_name="Liste_demandeurs_visite_entreprise_FGE_2026-2027.xlsx",
+                file_name=f"Liste_demandeurs_visite_entreprise_{'TLC' if departement_admin == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx",
                 mime=XLSX_MIME,
                 key="admin_excel_liste_visites_entreprise"
             )
@@ -2368,7 +2551,8 @@ elif page == "Administration":
                 FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
                 WHERE TRIM(COALESCE(d.vice_dean_avis, '')) = 'Avis favorable'
                   AND COALESCE(r.type_demande, 'Stage rémunéré') IN ('Stage rémunéré','Stage non rémunéré')
-                ORDER BY d.id DESC""", con)
+                  AND COALESCE(r.departement, ?) = ?
+                ORDER BY d.id DESC""", con, params=(DEPARTEMENT_ELT, departement_admin))
         if not approved_people_df.empty:
             approved_people_df = approved_people_df.drop_duplicates(subset=["Matricule"])
         st.markdown("### 🎓 Demandeurs ayant obtenu un avis favorable")
@@ -2384,7 +2568,7 @@ elif page == "Administration":
         # Liste complète des demandeurs par situation (Excel)
         st.markdown("### 📋 Liste des demandeurs de stage rémunéré et non rémunéré par situation (Excel)")
         with sqlite3.connect(DB_FILE) as con_s:
-            situ_df = demandeurs_situation_df(con_s)
+            situ_df = demandeurs_situation_df(con_s, departement_admin)
         if situ_df.empty:
             st.info("Aucune demande enregistrée.")
         else:
@@ -2401,7 +2585,7 @@ elif page == "Administration":
                 for name_s in chosen:
                     sheets[name_s] = filtered[filtered["Situation"] == name_s].drop(columns=["Situation"]).reset_index(drop=True)
                 st.download_button("📊 Télécharger la liste des demandeurs (Excel)", dfs_to_excel_bytes(sheets),
-                                   "Liste_demandeurs_stage_avis_FGE_2026-2027.xlsx", XLSX_MIME, key="admin_excel_situations")
+                                   f"Liste_demandeurs_stage_avis_{'TLC' if departement_admin == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="admin_excel_situations")
             else:
                 st.info("Sélectionnez au moins une situation.")
 
@@ -2444,8 +2628,15 @@ elif page == "Administration":
                 "SELECT matricule, autorise_le, motif FROM autorisations_nouveau_stage ORDER BY autorise_le DESC", con
             )
         if not active_permissions.empty:
-            st.markdown("##### Autorisations de redépôt en attente d'utilisation")
-            st.dataframe(active_permissions, use_container_width=True, hide_index=True)
+            source_dept_by_matricule = {}
+            for _, source_row in students.iterrows():
+                source_dept_by_matricule[normalize_matricule(source_row.get("Mat. Etudiant", ""))] = departement_depuis_source(source_row)
+            active_permissions["_departement"] = active_permissions["matricule"].apply(
+                lambda value: source_dept_by_matricule.get(normalize_matricule(value), DEPARTEMENT_ELT))
+            active_permissions = active_permissions[active_permissions["_departement"] == departement_admin].drop(columns=["_departement"])
+            if not active_permissions.empty:
+                st.markdown("##### Autorisations de redépôt en attente d'utilisation")
+                st.dataframe(active_permissions, use_container_width=True, hide_index=True)
 
         st.divider()
         st.markdown("#### 🧹 Nettoyage intégral de la plateforme")
@@ -2482,7 +2673,11 @@ elif page == "Administration":
             st.rerun()
 
         with sqlite3.connect(DB_FILE) as con_evt_admin:
-            admin_events = pd.read_sql_query("SELECT demande_id AS reference_interne, matricule, nom, prenom, evenement, date_evenement, auteur, avis_associe, details FROM historique_evenements ORDER BY date_evenement DESC", con_evt_admin)
+            admin_events = pd.read_sql_query("""SELECT e.demande_id AS reference_interne, e.matricule, e.nom, e.prenom,
+                e.evenement, e.date_evenement, e.auteur, e.avis_associe, e.details
+                FROM historique_evenements e JOIN demandes r ON r.id=e.demande_id
+                WHERE COALESCE(r.departement, ?) = ? ORDER BY e.date_evenement DESC""", con_evt_admin,
+                params=(DEPARTEMENT_ELT, departement_admin))
         st.markdown("### 🕘 Historique des modifications, autorisations et avis")
         st.dataframe(admin_events, use_container_width=True, hide_index=True)
         st.download_button("📥 Télécharger le journal des modifications (Excel)", df_to_excel_bytes(admin_events, "Journal modifications"), "Journal_modifications_FGE_2026-2027.xlsx", XLSX_MIME, key="admin_events_excel")
@@ -2530,6 +2725,8 @@ elif page == "Administration":
                         "Matricule participant": part.get("matricule", ""), "Nom": part.get("nom", ""),
                         "Prénom": part.get("prenom", ""), "Nom arabe": part.get("nom_arabe", ""),
                         "Prénom arabe": part.get("prenom_arabe", ""), "Promotion": part.get("promotion", ""),
+                        "Filière": part.get("filiere", ""), "Spécialité": part.get("specialite", ""),
+                        "Structure": part.get("structure", ""), "Département": part.get("departement", DEPARTEMENT_ACTUEL),
                         "Groupe": part.get("groupe", ""), "Sous-groupe": part.get("sous_groupe", ""),
                         "Téléphone": part.get("telephone", ""), "E-mail": part.get("email", ""),
                         "N° CCP": part.get("ccp_number", "")})
@@ -2537,25 +2734,28 @@ elif page == "Administration":
                 export_data.to_excel(writer, index=False, sheet_name="Demandes")
                 pd.DataFrame(participant_rows).to_excel(writer, index=False, sheet_name="Participants")
             st.download_button("📊 Télécharger toutes les demandes en Excel", data=xlsx_buffer.getvalue(),
-                file_name="Demandes_stages_FGE_2026-2027.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                file_name=f"Demandes_stages_{'TLC' if departement_admin == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             with sqlite3.connect(DB_FILE) as con_x:
-                all_df = dossiers_export_df(con_x)
+                all_df = dossiers_export_df(con_x, "COALESCE(r.departement, ?) = ?", (DEPARTEMENT_ELT, departement_admin))
             if not all_df.empty:
                 st.download_button("📊 Excel — demandes par étudiant et leur avis", df_to_excel_bytes(all_df),
-                                   "Demandes_et_avis_FGE_2026-2027.xlsx", XLSX_MIME, key="admin_excel_avis")
+                                   f"Demandes_et_avis_{'TLC' if departement_admin == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="admin_excel_avis")
             st.markdown("### Consulter le formulaire signé")
             stage_data = data[data["type_demande"].fillna("Stage rémunéré").isin(TYPES_DEMANDE_STAGE)]
             st.markdown("### Consulter le formulaire signé d'un stage (rémunéré ou non rémunéré)")
-            selected=st.selectbox("Référence de demande de stage",options=stage_data["id"].tolist(),
-                                  format_func=lambda x:reference_demande(x, data.loc[data.id==x, "type_demande"].iloc[0]))
-            with sqlite3.connect(DB_FILE) as con:
-                row=con.execute("SELECT signed_pdf,statut FROM demandes WHERE id=?",(selected,)).fetchone()
-            if row and row[0]:
-                st.success(f"Statut : {row[1]}")
-                st.download_button("⬇️ Télécharger le formulaire signé",data=bytes(row[0]),
-                                   file_name=f"Demande_signee_{reference_demande(selected, data.loc[data.id==selected, 'type_demande'].iloc[0])}.pdf",mime="application/pdf")
-            elif row:
-                st.warning(f"Statut : {row[1]} — le document signé n'a pas encore été déposé.")
+            if stage_data.empty:
+                st.info("Aucune demande de stage n'est enregistrée pour ce département.")
+            else:
+                selected=st.selectbox("Référence de demande de stage",options=stage_data["id"].tolist(),
+                                      format_func=lambda x:reference_demande(x, data.loc[data.id==x, "type_demande"].iloc[0]))
+                with sqlite3.connect(DB_FILE) as con:
+                    row=con.execute("SELECT signed_pdf,statut FROM demandes WHERE id=?",(selected,)).fetchone()
+                if row and row[0]:
+                    st.success(f"Statut : {row[1]}")
+                    st.download_button("⬇️ Télécharger le formulaire signé",data=bytes(row[0]),
+                                       file_name=f"Demande_signee_{'TLC' if departement_admin == DEPARTEMENT_TLC else 'ELT'}_{reference_demande(selected, data.loc[data.id==selected, 'type_demande'].iloc[0])}.pdf",mime="application/pdf")
+                elif row:
+                    st.warning(f"Statut : {row[1]} — le document signé n'a pas encore été déposé.")
     elif pwd: st.error("Mot de passe incorrect.")
 
 
@@ -2567,28 +2767,34 @@ elif page == "Chef de département":
     except Exception:
         expected_chef = os.getenv("CHEF_DEPT_PASSWORD", admin_password())
     if pwd_chef and pwd_chef == expected_chef:
-        render_stage_dashboard(students, DB_FILE, "chef")
+        departement_chef = st.selectbox("Département à traiter", DEPARTEMENTS_FGE, key="chef_department_filter")
+        render_stage_dashboard(students, DB_FILE, "chef", departement=departement_chef)
         st.divider()
         with sqlite3.connect(DB_FILE) as con:
             ensure_all_dossiers(con)
             con.commit()
-            chef_data = pd.read_sql_query("SELECT id, date_soumission, matricule, nom, prenom, entreprise, sujet_stage, statut, type_demande FROM demandes WHERE type_demande IN ('Stage rémunéré','Stage non rémunéré') ORDER BY id DESC", con)
+            chef_data = pd.read_sql_query("SELECT id, date_soumission, matricule, nom, prenom, entreprise, sujet_stage, statut, type_demande FROM demandes WHERE type_demande IN ('Stage rémunéré','Stage non rémunéré') AND COALESCE(departement, ?) = ? ORDER BY id DESC", con, params=(DEPARTEMENT_ELT, departement_chef))
         with sqlite3.connect(DB_FILE) as con_hist_chef:
             chef_history = pd.read_sql_query("""SELECT id AS reference_interne, date_soumission AS date_demande,
-                departement, matricule, nom, prenom, nom_arabe, prenom_arabe, promotion, groupe, sous_groupe,
+                departement, filiere, specialite, structure, matricule, nom, prenom, nom_arabe, prenom_arabe, promotion, groupe, sous_groupe,
                 telephone, email, wilaya_residence, date_naissance, lieu_naissance, ville_naissance, wilaya_naissance,
                 type_demande, entreprise, secteur, adresse_entreprise, wilaya_entreprise, telephone_entreprise,
                 email_entreprise, responsable, fonction_responsable, sujet_stage, domaine_stage,
                 enseignant_superviseur, programme_stage, date_debut, date_fin, observations, statut,
                 signed_pdf IS NOT NULL AS document_signe, signed_upload_date AS date_televersement_document_signe,
                 chef_avis AS avis_chef_departement, chef_avis_date AS date_avis_chef_departement,
-                chef_observation AS observation_chef_departement FROM demandes ORDER BY id DESC""", con_hist_chef)
+                chef_observation AS observation_chef_departement FROM demandes
+                WHERE COALESCE(departement, ?) = ? ORDER BY id DESC""", con_hist_chef,
+                params=(DEPARTEMENT_ELT, departement_chef))
         st.markdown("### 🗂️ Historique complet des demandeurs — stages et visites")
         st.dataframe(chef_history, use_container_width=True, hide_index=True)
         st.download_button("📊 Télécharger l'historique complet (Excel)", df_to_excel_bytes(chef_history, "Historique complet"),
-            "Historique_complet_demandeurs_FGE_2026-2027.xlsx", XLSX_MIME, key="chef_history_all")
+            f"Historique_complet_demandeurs_{'TLC' if departement_chef == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="chef_history_all")
         with sqlite3.connect(DB_FILE) as con_evt:
-            chef_events = pd.read_sql_query("SELECT demande_id AS reference_interne, matricule, nom, prenom, evenement, date_evenement, auteur, avis_associe, details FROM historique_evenements ORDER BY date_evenement DESC", con_evt)
+            chef_events = pd.read_sql_query("""SELECT e.demande_id AS reference_interne, e.matricule, e.nom, e.prenom,
+                e.evenement, e.date_evenement, e.auteur, e.avis_associe, e.details FROM historique_evenements e
+                JOIN demandes r ON r.id=e.demande_id WHERE COALESCE(r.departement, ?) = ?
+                ORDER BY e.date_evenement DESC""", con_evt, params=(DEPARTEMENT_ELT, departement_chef))
         st.markdown("### 🕘 Historique des modifications et autorisations")
         st.dataframe(chef_events, use_container_width=True, hide_index=True)
         st.download_button("📥 Télécharger le journal des modifications (Excel)", df_to_excel_bytes(chef_events, "Journal modifications"), "Journal_modifications_FGE_2026-2027.xlsx", XLSX_MIME, key="chef_events_excel")
@@ -2596,10 +2802,10 @@ elif page == "Chef de département":
             st.info("Aucune demande de stage.")
         else:
             with sqlite3.connect(DB_FILE) as con_x:
-                chef_df = dossiers_export_df(con_x)
+                chef_df = dossiers_export_df(con_x, "COALESCE(r.departement, ?) = ?", (DEPARTEMENT_ELT, departement_chef))
             if not chef_df.empty:
                 st.download_button("📊 Excel — demandes par étudiant et leur avis", df_to_excel_bytes(chef_df),
-                                   "Demandes_et_avis_FGE_2026-2027.xlsx", XLSX_MIME, key="chef_excel")
+                                   f"Demandes_et_avis_{'TLC' if departement_chef == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="chef_excel")
             ids = chef_data["id"].tolist()
             selected_chef = st.selectbox("Demande à traiter", ids, format_func=lambda x: f"{reference_demande(x, chef_data.loc[chef_data.id==x, 'type_demande'].iloc[0])} — " + str(chef_data.loc[chef_data.id==x, "nom"].iloc[0]) + " " + str(chef_data.loc[chef_data.id==x, "prenom"].iloc[0]))
             with sqlite3.connect(DB_FILE) as con:
@@ -2660,6 +2866,7 @@ elif page == "Chef de département":
                 def generate_for(dos):
                     student = dict(by_key.get(dos["matricule_key"]) or
                                    {"matricule": dos["matricule"], "nom": dos["nom"], "prenom": dos["prenom"]})
+                    student = enrich_student_from_official_source(student)
                     payload = build_three_stage_documents(rec, student, nb_students)
                     stamp = datetime.now().isoformat(timespec="minutes")
                     with sqlite3.connect(DB_FILE) as con_g:
@@ -2726,8 +2933,9 @@ elif page == "Chef de département":
                 niveau,diplome_prepare,specialite,date_naissance,lieu_naissance,telephone,email,
                 entreprise,wilaya_entreprise,date_debut,date_fin,statut,chef_avis,chef_avis_date,
                 chef_observation,visite_date_generation,visite_docx IS NOT NULL AS document_genere
-                FROM demandes WHERE type_demande='Visite en entreprise' ORDER BY id DESC""", con)
-            visit_export_df = visites_export_df(con)
+                FROM demandes WHERE type_demande='Visite en entreprise' AND COALESCE(departement, ?) = ? ORDER BY id DESC""", con,
+                params=(DEPARTEMENT_ELT, departement_chef))
+            visit_export_df = visites_export_df(con, departement_chef)
         st.caption("Suivi séparé des demandes de visite : références VIS-xxxxx. Les stages rémunérés et non rémunérés utilisent STG-xxxxx.")
         st.metric("Nombre de demandes de visite", int(len(visit_df)))
         if visit_df.empty:
@@ -2817,7 +3025,8 @@ elif page == "Vice-doyen":
     if not expected_vd:
         st.warning("Configurez VICE_DEAN_PASSWORD dans les secrets Streamlit pour activer cet espace.")
     elif pwd_vd and pwd_vd == expected_vd:
-        render_stage_dashboard(students, DB_FILE, "vice_dean")
+        departement_vd = st.selectbox("Département à consulter", DEPARTEMENTS_FGE, key="vd_department_filter")
+        render_stage_dashboard(students, DB_FILE, "vice_dean", departement=departement_vd)
         st.divider()
         with sqlite3.connect(DB_FILE) as con:
             ensure_all_dossiers(con)
@@ -2828,31 +3037,37 @@ elif page == "Vice-doyen":
                 FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
                 WHERE d.documents_docx IS NOT NULL AND COALESCE(r.chef_avis, '') = 'Avis favorable'
                   AND COALESCE(r.type_demande, '') IN ('Stage rémunéré','Stage non rémunéré')
-                ORDER BY d.demande_id DESC, d.id""", con)
+                  AND COALESCE(r.departement, ?) = ?
+                ORDER BY d.demande_id DESC, d.id""", con, params=(DEPARTEMENT_ELT, departement_vd))
         flash_vd = st.session_state.pop("vd_flash", None)
         if flash_vd:
             st.success(flash_vd)
         with sqlite3.connect(DB_FILE) as con_x:
-            vd_df = dossiers_export_df(con_x, "d.documents_docx IS NOT NULL")
+            vd_df = dossiers_export_df(con_x, "d.documents_docx IS NOT NULL AND COALESCE(r.departement, ?) = ?", (DEPARTEMENT_ELT, departement_vd))
         if not vd_df.empty:
             st.download_button("📊 Excel — dossiers par étudiant et leur avis", df_to_excel_bytes(vd_df),
                                "Dossiers_et_avis_FGE_2026-2027.xlsx", XLSX_MIME, key="vd_excel")
         with sqlite3.connect(DB_FILE) as con_hist_vd:
             vd_history = pd.read_sql_query("""SELECT id AS reference_interne, date_soumission AS date_demande,
-                departement, matricule, nom, prenom, nom_arabe, prenom_arabe, promotion, groupe, sous_groupe,
+                departement, filiere, specialite, structure, matricule, nom, prenom, nom_arabe, prenom_arabe, promotion, groupe, sous_groupe,
                 telephone, email, wilaya_residence, date_naissance, lieu_naissance, ville_naissance, wilaya_naissance,
                 type_demande, entreprise, secteur, adresse_entreprise, wilaya_entreprise, telephone_entreprise,
                 email_entreprise, responsable, fonction_responsable, sujet_stage, domaine_stage,
                 enseignant_superviseur, programme_stage, date_debut, date_fin, observations, statut,
                 signed_pdf IS NOT NULL AS document_signe, signed_upload_date AS date_televersement_document_signe,
                 chef_avis AS avis_chef_departement, chef_avis_date AS date_avis_chef_departement,
-                chef_observation AS observation_chef_departement FROM demandes ORDER BY id DESC""", con_hist_vd)
+                chef_observation AS observation_chef_departement FROM demandes
+                WHERE COALESCE(departement, ?) = ? ORDER BY id DESC""", con_hist_vd,
+                params=(DEPARTEMENT_ELT, departement_vd))
         st.markdown("### 🗂️ Historique complet des demandeurs — stages et visites")
         st.dataframe(vd_history, use_container_width=True, hide_index=True)
         st.download_button("📊 Télécharger l'historique complet (Excel)", df_to_excel_bytes(vd_history, "Historique complet"),
-            "Historique_complet_demandeurs_FGE_2026-2027.xlsx", XLSX_MIME, key="vd_history_all")
+            f"Historique_complet_demandeurs_{'TLC' if departement_vd == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="vd_history_all")
         with sqlite3.connect(DB_FILE) as con_evt_vd:
-            vd_events = pd.read_sql_query("SELECT demande_id AS reference_interne, matricule, nom, prenom, evenement, date_evenement, auteur, avis_associe, details FROM historique_evenements ORDER BY date_evenement DESC", con_evt_vd)
+            vd_events = pd.read_sql_query("""SELECT e.demande_id AS reference_interne, e.matricule, e.nom, e.prenom,
+                e.evenement, e.date_evenement, e.auteur, e.avis_associe, e.details FROM historique_evenements e
+                JOIN demandes r ON r.id=e.demande_id WHERE COALESCE(r.departement, ?) = ?
+                ORDER BY e.date_evenement DESC""", con_evt_vd, params=(DEPARTEMENT_ELT, departement_vd))
         st.markdown("### 🕘 Historique des modifications et autorisations")
         st.dataframe(vd_events, use_container_width=True, hide_index=True)
         st.download_button("📥 Télécharger le journal des modifications (Excel)", df_to_excel_bytes(vd_events, "Journal modifications"), "Journal_modifications_FGE_2026-2027.xlsx", XLSX_MIME, key="vd_events_excel")
