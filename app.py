@@ -718,6 +718,20 @@ def decode_promotion(promotion):
         annee = ANNEES_FR[m.group(1)]
         return {"inscrit": f"{annee} année Licence", "specialite": "Télécommunications", "diplome_stage": "de licence",
                 "passage": f"en {annee} année Licence en Télécommunications."}
+    # Promotions du département TLC : les deux parcours de Master doivent être
+    # explicitement libellés dans les documents officiels (Formulaire 4 et convention).
+    m = re.fullmatch(r"M2ST", code)
+    if m:
+        return {"inscrit": "deuxième année master (M2ST)",
+                "specialite": "Système de Télécommunications",
+                "diplome_stage": "de master",
+                "passage": "en deuxième année master (M2ST) en vue de l’obtention du diplôme préparé en Système de Télécommunications."}
+    m = re.fullmatch(r"M2RT", code)
+    if m:
+        return {"inscrit": "deuxième année master (M2RT)",
+                "specialite": "Réseaux et télécommunications",
+                "diplome_stage": "de master",
+                "passage": "en deuxième année master (M2RT) en vue de l’obtention du diplôme préparé en Réseaux et télécommunications."}
     m = re.fullmatch(r"M([12])TLC", code)
     if m:
         annee = ANNEES_FR[m.group(1)]
@@ -752,12 +766,22 @@ def informations_formation_etudiant(student):
     specialite = str(student.get("specialite", "") or "").strip()
     structure = str(student.get("structure", "") or "").strip()
     departement = str(student.get("departement", "") or "").strip() or DEPARTEMENT_ACTUEL
-    if filiere:
+    # Le Formulaire 4 doit afficher une filière stable et explicite pour TLC,
+    # même si le libellé du classeur source comporte une variante typographique.
+    if departement.casefold() == DEPARTEMENT_TLC.casefold():
+        info["filiere"] = "Télécommunications"
+    elif filiere:
         info["filiere"] = filiere
     else:
-        info["filiere"] = "Électrotechnique" if departement == DEPARTEMENT_ELT else "Télécommunications"
+        info["filiere"] = "Électrotechnique"
     if specialite:
         info["specialite"] = specialite
+    # Pour les deux parcours M2 TLC, le libellé officiel demandé est prioritaire
+    # afin que l'article 1 soit conforme au diplôme réellement préparé.
+    if norm_promo(promotion) == "M2ST":
+        info["specialite"] = "Système de Télécommunications"
+    elif norm_promo(promotion) == "M2RT":
+        info["specialite"] = "Réseaux et télécommunications"
     if structure:
         info["structure"] = structure
     else:
@@ -765,7 +789,10 @@ def informations_formation_etudiant(student):
     # La phrase d'inscription cite d'abord le niveau puis la filière et la spécialité réelles.
     niveau = info.get("inscrit", promotion or "")
     filiere_phrase = info["filiere"]
-    if specialite and _normaliser_libelle_source(specialite) != _normaliser_libelle_source(filiere_phrase):
+    if departement.casefold() == DEPARTEMENT_TLC.casefold() and norm_promo(promotion) in {"M2ST", "M2RT"}:
+        # Formulation demandée dans l'article 1 : « diplôme préparé en [spécialité] ».
+        formation = specialite or filiere_phrase
+    elif specialite and _normaliser_libelle_source(specialite) != _normaliser_libelle_source(filiere_phrase):
         formation = f"{filiere_phrase}, spécialité {specialite}"
     else:
         formation = filiere_phrase
@@ -866,10 +893,15 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
         "«Spécialité»": specialite,
         "«Structure»": structure,
         "«Département»": info.get("departement", r.get("departement", DEPARTEMENT_ACTUEL)),
-        "Electrotechnique": specialite or filiere,
-        "electrotechnique": specialite or filiere,
-        "Électrotechnique": specialite or filiere,
-        "électrotechnique": specialite or filiere,
+        # Remplacer le nom du département dans l'article 1 du modèle institutionnel.
+        "département Electrotechnique": "département de Télécommunications" if info.get("departement") == DEPARTEMENT_TLC else "département Electrotechnique",
+        "Département Electrotechnique": "Département de Télécommunications" if info.get("departement") == DEPARTEMENT_TLC else "Département Electrotechnique",
+        "département d’Electrotechnique": "département de Télécommunications" if info.get("departement") == DEPARTEMENT_TLC else "département d’Electrotechnique",
+        "département d'Electrotechnique": "département de Télécommunications" if info.get("departement") == DEPARTEMENT_TLC else "département d'Electrotechnique",
+        "Electrotechnique": filiere if info.get("departement") == DEPARTEMENT_TLC else (specialite or filiere),
+        "electrotechnique": filiere if info.get("departement") == DEPARTEMENT_TLC else (specialite or filiere),
+        "Électrotechnique": filiere if info.get("departement") == DEPARTEMENT_TLC else (specialite or filiere),
+        "électrotechnique": filiere if info.get("departement") == DEPARTEMENT_TLC else (specialite or filiere),
         "Département d’électrotechnique": structure,
         "Département de Télécommunications": structure,
         # Article 2 : le diplôme dépend du cycle (ingénieur / master / licence).
