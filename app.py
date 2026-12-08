@@ -1071,6 +1071,9 @@ def init_db():
             "signed_upload_date": "TEXT",
             # Masquage de l'affichage historique sans supprimer les décisions validées.
             "historique_efface": "INTEGER DEFAULT 0",
+            # Annulation par l'étudiant (la demande reste conservée) et copie du formulaire PDF généré.
+            "annulee": "INTEGER DEFAULT 0", "date_annulation": "TEXT", "motif_annulation": "TEXT",
+            "statut_avant_annulation": "TEXT", "formulaire_pdf": "BLOB",
         }
         for col, typ in migrations.items():
             if col not in cols: con.execute(f"ALTER TABLE demandes ADD COLUMN {col} {typ}")
@@ -1200,7 +1203,8 @@ def favorable_dossiers_for(con, matricule_key):
         FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
         WHERE d.matricule_key = ? AND TRIM(COALESCE(d.vice_dean_avis, '')) = 'Avis favorable'
           AND COALESCE(r.type_demande, 'Stage rémunéré') = 'Stage rémunéré'
-        ORDER BY d.id DESC""", (matricule_key,))
+          AND (COALESCE(r.annulee, 0) = 0 OR ? = 0)
+        ORDER BY d.id DESC""", (matricule_key, int(ANNULATION_LIBERE_BLOCAGE)))
     cols = [c[0] for c in cur.description]
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 
@@ -1209,6 +1213,8 @@ AVIS_DEF = "Avis défavorable"
 
 def refresh_request_status(con, rid):
     """Met à jour le statut global de la demande à partir de l'état de chaque dossier individuel."""
+    if con.execute("SELECT 1 FROM demandes WHERE id=? AND annulee=1", (rid,)).fetchone():
+        return
     rows = con.execute("""SELECT documents_docx IS NOT NULL, TRIM(COALESCE(vice_dean_avis, ''))
         FROM dossiers_etudiants WHERE demande_id=?""", (rid,)).fetchall()
     if not rows:
@@ -1314,7 +1320,7 @@ def dossiers_export_df(con, where="", params=(), include_ccp=True):
     sql = """SELECT r.id, r.type_demande, d.matricule, d.nom, d.prenom, COALESCE(NULLIF(d.promotion, ''), r.promotion),
             d.ccp_number, r.entreprise, r.sujet_stage, r.enseignant_superviseur, r.date_debut, r.date_fin,
             r.date_soumission, r.statut, d.documents_docx IS NOT NULL, d.documents_date,
-            d.vice_dean_avis, d.vice_dean_date, d.vice_dean_comment
+            d.vice_dean_avis, d.vice_dean_date, d.vice_dean_comment, r.annulee
         FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
         WHERE COALESCE(r.type_demande, 'Stage rémunéré') IN ('Stage rémunéré','Stage non rémunéré')"""
     if where:
@@ -1324,7 +1330,9 @@ def dossiers_export_df(con, where="", params=(), include_ccp=True):
     for r in con.execute(sql, params).fetchall():
         type_stage = r[1] or "Stage rémunéré"
         avis = (r[16] or "").strip()
-        if not avis:
+        if not avis and r[19]:
+            avis = "Demande annulée"
+        elif not avis:
             avis = "En attente de l'avis du Vice-doyen" if r[13] else "Dossier pas encore transmis au Vice-doyen"
         row = {"Référence": reference_demande(r[0], type_stage), "Type de stage": type_stage, "Matricule": r[2], "Nom": r[3], "Prénom": r[4], "Promotion": r[5]}
         if include_ccp:
@@ -1353,7 +1361,7 @@ def df_to_excel_bytes(df, sheet_name="Demandes et avis"):
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
-SITUATION_ORDER = ["Avis favorable", "En instance", "Avis défavorable", "Document signé non reçu"]
+SITUATION_ORDER = ["Avis favorable", "En instance", "Avis défavorable", "Document signé non reçu", "Demande annulée"]
 
 def demandeurs_situation_df(con, departement=None):
     """Tous les demandeurs de stage (un par étudiant et par demande) avec leur situation, leur avis et l'observation.
@@ -1364,7 +1372,7 @@ def demandeurs_situation_df(con, departement=None):
     rows = con.execute("""SELECT r.id, r.matricule, d.matricule, d.nom, d.prenom, COALESCE(NULLIF(d.promotion, ''), r.promotion),
             d.ccp_number, r.entreprise, r.sujet_stage, r.enseignant_superviseur, r.date_debut, r.date_fin,
             r.date_soumission, r.signed_pdf IS NOT NULL, d.documents_docx IS NOT NULL,
-            TRIM(COALESCE(d.vice_dean_avis, '')), d.vice_dean_date, d.vice_dean_comment
+            TRIM(COALESCE(d.vice_dean_avis, '')), d.vice_dean_date, d.vice_dean_comment, r.annulee
         FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
         WHERE COALESCE(r.type_demande, 'Stage rémunéré') IN ('Stage rémunéré','Stage non rémunéré')
           AND (? IS NULL OR COALESCE(r.departement, ?) = ?)
@@ -1372,7 +1380,9 @@ def demandeurs_situation_df(con, departement=None):
     out = []
     for r in rows:
         signed, docs, avis = bool(r[13]), bool(r[14]), r[15]
-        if not signed:
+        if r[18]:
+            situation, etape = "Demande annulée", "Annulée par l'étudiant"
+        elif not signed:
             situation, etape = "Document signé non reçu", "Chez l'étudiant (demande signée à déposer)"
         elif avis == AVIS_FAV:
             situation, etape = "Avis favorable", "Avis rendu"
@@ -1436,12 +1446,12 @@ def stage_dashboard_data(students_df, db_path, departement=None):
             if departement:
                 requests = pd.read_sql_query("""SELECT id, matricule, nom, prenom, promotion, type_demande,
                     date_soumission, statut, chef_avis, chef_avis_date, signed_upload_date, participants_json
-                    FROM demandes WHERE COALESCE(departement, ?) = ? ORDER BY id DESC""", con,
+                    FROM demandes WHERE COALESCE(departement, ?) = ? AND COALESCE(annulee, 0)=0 ORDER BY id DESC""", con,
                     params=(DEPARTEMENT_ELT, departement))
             else:
                 requests = pd.read_sql_query("""SELECT id, matricule, nom, prenom, promotion, type_demande,
                     date_soumission, statut, chef_avis, chef_avis_date, signed_upload_date, participants_json
-                    FROM demandes ORDER BY id DESC""", con)
+                    FROM demandes WHERE COALESCE(annulee, 0)=0 ORDER BY id DESC""", con)
     except Exception:
         requests = pd.DataFrame(columns=["id", "matricule", "nom", "prenom", "promotion", "type_demande", "date_soumission", "statut", "chef_avis", "chef_avis_date", "signed_upload_date"])
 
@@ -1637,6 +1647,153 @@ def colored_dashboard_excel(sheets):
 def admin_password():
     try: return st.secrets.get("ADMIN_PASSWORD", os.getenv("ADMIN_PASSWORD", ""))
     except Exception: return os.getenv("ADMIN_PASSWORD", "")
+
+# ───────────────────────── Annulation des demandes et documents de l'étudiant ─────────
+# Une demande annulée n'est JAMAIS supprimée : ses données, fichiers et avis restent dans l'historique.
+# Mettre False pour qu'un avis favorable continue de bloquer l'étudiant même après annulation.
+ANNULATION_LIBERE_BLOCAGE = True
+STATUT_ANNULE = "Demande annulée par l'étudiant"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def demandes_de_l_etudiant(con, matricule):
+    """Toutes les demandes (stages et visites) où l'étudiant est demandeur principal ou participant."""
+    key = normalize_matricule(matricule)
+    cur = con.execute("""SELECT r.id, r.matricule, r.type_demande, r.entreprise, r.date_soumission, r.statut,
+            COALESCE(r.annulee, 0) AS annulee, r.date_annulation, r.formulaire_pdf, r.signed_pdf, r.visite_docx,
+            d.documents_docx
+        FROM demandes r LEFT JOIN dossiers_etudiants d ON d.demande_id=r.id AND d.matricule_key=?
+        ORDER BY r.id DESC""", (key,))
+    cols = [c[0] for c in cur.description]
+    result = []
+    for row in cur.fetchall():
+        rec = dict(zip(cols, row))
+        rec["principal"] = normalize_matricule(rec["matricule"]) == key
+        if rec["principal"] or rec["documents_docx"] is not None or con.execute(
+                "SELECT 1 FROM dossiers_etudiants WHERE demande_id=? AND matricule_key=?", (rec["id"], key)).fetchone():
+            result.append(rec)
+    return result
+
+
+def annuler_demande(con, rid, matricule, motif=""):
+    """Annule une demande (tout type, toute date). Seul le demandeur principal peut le faire.
+
+    Retourne True si l'annulation a été enregistrée.
+    """
+    row = con.execute("""SELECT matricule, nom, prenom, statut, COALESCE(annulee, 0), chef_avis, type_demande
+        FROM demandes WHERE id=?""", (rid,)).fetchone()
+    if not row or row[4] or normalize_matricule(row[0]) != normalize_matricule(matricule):
+        return False
+    stamp = datetime.now().isoformat(timespec="seconds")
+    con.execute("""UPDATE demandes SET annulee=1, date_annulation=?, motif_annulation=?, statut_avant_annulation=?,
+        statut=? WHERE id=?""", (stamp, motif.strip(), row[3], STATUT_ANNULE, rid))
+    con.execute("DELETE FROM autorisations_modification WHERE demande_id=?", (rid,))
+    details = f"{row[6] or 'Stage rémunéré'} — statut avant annulation : {row[3] or '—'}"
+    if motif.strip():
+        details += f" — motif : {motif.strip()}"
+    con.execute("""INSERT INTO historique_evenements
+        (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details)
+        VALUES (?,?,?,?,?,?,?,?,?)""",
+        (rid, row[0], row[1], row[2], "Demande annulée", stamp, "Étudiant", row[5] or "", details))
+    return True
+
+
+def demande_active_pour(rid, matricule, type_demande):
+    """La demande affichée en session appartient bien à cet étudiant, à ce type, et n'est pas annulée."""
+    with sqlite3.connect(DB_FILE) as con:
+        row = con.execute("SELECT matricule, type_demande, COALESCE(annulee, 0) FROM demandes WHERE id=?",
+                          (rid,)).fetchone()
+    return bool(row and normalize_matricule(row[0]) == normalize_matricule(matricule)
+                and row[1] == type_demande and not row[2])
+
+
+def render_mes_demandes(student):
+    """Espace étudiant : téléchargement de tous ses documents et annulation de ses demandes."""
+    key = normalize_matricule(student["matricule"])
+    flash = st.session_state.pop("annulation_flash", None)
+    if flash:
+        st.success(flash)
+    with sqlite3.connect(DB_FILE) as con:
+        demandes = demandes_de_l_etudiant(con, key)
+    if not demandes:
+        return
+
+    def libelle(rec):
+        etat = "🚫 Annulée" if rec["annulee"] else (rec["statut"] or "—")
+        return (f"{reference_demande(rec['id'], rec['type_demande'])} — {rec['type_demande'] or 'Stage rémunéré'} — "
+                f"{rec['entreprise'] or '—'} — {str(rec['date_soumission'] or '')[:10]} — {etat}")
+
+    with st.expander("📁 Tous mes documents générés (toutes mes demandes)"):
+        for rec in demandes:
+            ref = reference_demande(rec["id"], rec["type_demande"])
+            st.markdown(f"**{libelle(rec)}**")
+            fichiers = []
+            if rec["principal"] and rec["formulaire_pdf"]:
+                fichiers.append(("⬇️ Formulaire de demande (PDF)", rec["formulaire_pdf"],
+                                 f"Demande_stage_FGE_{ref}.pdf", "application/pdf", "form"))
+            if rec["documents_docx"]:
+                fichiers.append(("⬇️ Les trois documents de stage (DOCX)", rec["documents_docx"],
+                                 f"Documents_stage_{ref}_{key}.docx", DOCX_MIME, "docs"))
+            if rec["principal"] and rec["visite_docx"]:
+                fichiers.append(("⬇️ Document Visite.docx", rec["visite_docx"], f"Visite_FGE_{ref}.docx",
+                                 DOCX_MIME, "visite"))
+            if rec["principal"] and rec["signed_pdf"]:
+                fichiers.append(("⬇️ Document signé (PDF)", rec["signed_pdf"], f"Document_signe_{ref}.pdf",
+                                 "application/pdf", "signe"))
+            if not fichiers:
+                st.caption("Aucun document enregistré pour cette demande.")
+            for label, contenu, nom, mime, genre in fichiers:
+                st.download_button(label, bytes(contenu), nom, mime, key=f"mes_{genre}_{rec['id']}_{key}")
+
+    annulables = {rec["id"]: rec for rec in demandes if rec["principal"] and not rec["annulee"]}
+    with st.expander("🗑️ Annuler une demande"):
+        st.caption("Vous pouvez annuler une demande quels que soient son type, sa date de dépôt et son état. "
+                   "Elle reste conservée dans l'historique. L'annulation d'une demande en groupe concerne tous "
+                   "ses participants et ne peut être faite que par le demandeur principal.")
+        if any(not rec["principal"] and not rec["annulee"] for rec in demandes):
+            st.info("Pour les demandes où vous êtes participant, contactez le demandeur principal.")
+        if not annulables:
+            st.write("Aucune demande à annuler.")
+            return
+        rid = st.selectbox("Demande à annuler", list(annulables), format_func=lambda x: libelle(annulables[x]),
+                           key=f"annul_sel_{key}")
+        motif = st.text_input("Motif de l'annulation (facultatif)", key=f"annul_motif_{key}_{rid}")
+        confirme = st.checkbox("Je confirme l'annulation de cette demande (action définitive).",
+                               key=f"annul_ok_{key}_{rid}")
+        if st.button("🗑️ Annuler cette demande", disabled=not confirme, key=f"annul_btn_{key}_{rid}"):
+            with sqlite3.connect(DB_FILE) as con:
+                ok = annuler_demande(con, rid, key, motif)
+                con.commit()
+            if ok:
+                for session_key in ("active_request_id", "active_pdf", "last_visit_id", "last_visit_docx"):
+                    st.session_state.pop(session_key, None)
+                st.session_state["annulation_flash"] = (
+                    f"Demande {reference_demande(rid, annulables[rid]['type_demande'])} annulée. "
+                    "Vous pouvez déposer une nouvelle demande.")
+            st.rerun()
+
+
+def render_demandes_annulees(departement, prefix):
+    """Liste des demandes annulées (espaces administratifs) avec export Excel."""
+    with sqlite3.connect(DB_FILE) as con:
+        df = pd.read_sql_query("""SELECT id, type_demande, matricule, nom, prenom, promotion, entreprise,
+            date_soumission, date_annulation, motif_annulation, statut_avant_annulation, chef_avis
+            FROM demandes WHERE COALESCE(annulee, 0)=1 AND COALESCE(departement, ?) = ?
+            ORDER BY date_annulation DESC""", con, params=(DEPARTEMENT_ELT, departement))
+    st.markdown("### 🚫 Demandes annulées")
+    if df.empty:
+        st.caption("Aucune demande annulée.")
+        return
+    df.insert(0, "Référence", [reference_demande(i, t) for i, t in zip(df["id"], df["type_demande"])])
+    df = df.drop(columns="id").rename(columns={
+        "type_demande": "Type", "matricule": "Matricule", "nom": "Nom", "prenom": "Prénom", "promotion": "Promotion",
+        "entreprise": "Entreprise", "date_soumission": "Date de dépôt", "date_annulation": "Date d'annulation",
+        "motif_annulation": "Motif", "statut_avant_annulation": "Statut avant annulation",
+        "chef_avis": "Avis du Chef"})
+    st.dataframe(df, use_container_width=True, hide_index=True)
+    st.download_button("📊 Télécharger les demandes annulées (Excel)", df_to_excel_bytes(df, "Demandes annulées"),
+                       "Demandes_annulees_FGE_2026-2027.xlsx", XLSX_MIME, key=f"{prefix}_annulees_excel")
+
 
 def build_request_pdf(request_data, participants):
     """Génère un PDF dont les cellules s'adaptent au contenu et passent sur plusieurs pages."""
@@ -1939,6 +2096,8 @@ if page == "Demande de stage":
         else:
             main_student = student_record(found.iloc[0])
             st.success(f"Département : {main_student.get('departement', DEPARTEMENT_ACTUEL)} | Filière : {main_student.get('filiere') or '—'} | Spécialité : {main_student.get('specialite') or '—'}")
+            # Documents et annulation : accessibles même en cas de blocage ou de congé académique.
+            render_mes_demandes(main_student)
             if main_student.get("est_en_conge_academique"):
                 st.error("⛔ Votre dossier indique un congé académique (Congé académique : OUI). Vous ne pouvez pas déposer une demande de stage ou de visite pendant cette période. Veuillez contacter l'administration si cette information est incorrecte.")
                 st.stop()
@@ -1962,6 +2121,7 @@ if page == "Demande de stage":
                     d.documents_docx, d.documents_date, d.matricule
                     FROM demandes r JOIN dossiers_etudiants d ON d.demande_id=r.id
                     WHERE d.matricule_key=? AND r.type_demande IN ('Stage rémunéré','Stage non rémunéré')
+                      AND COALESCE(r.annulee, 0)=0
                     ORDER BY r.id DESC LIMIT 1""", (normalize_matricule(main_student["matricule"]),)).fetchone()
             if latest_stage and latest_stage[4]:
                 with st.expander("📄 Mes documents de stage préremplis — téléchargement immédiat", expanded=True):
@@ -1992,7 +2152,8 @@ if page == "Demande de stage":
                     r.signed_upload_date AS date_televersement_document_signe,
                     r.chef_avis AS avis_chef_departement,
                     r.chef_avis_date AS date_avis_chef_departement,
-                    r.chef_observation AS observation_chef_departement
+                    r.chef_observation AS observation_chef_departement,
+                    COALESCE(r.annulee, 0) AS demande_annulee, r.date_annulation, r.motif_annulation
                     FROM demandes r LEFT JOIN dossiers_etudiants d
                       ON d.demande_id=r.id AND d.matricule_key=?
                     WHERE r.matricule=? OR d.matricule_key=? ORDER BY r.id DESC""",
@@ -2037,24 +2198,59 @@ if page == "Demande de stage":
                     (matricule_key,)
                 ).fetchone() is not None
                 favorable_previous_requests = favorable_dossiers_for(con, matricule_key)
-                edit_authorized_any = con.execute("SELECT 1 FROM autorisations_modification a JOIN demandes r ON r.id=a.demande_id WHERE a.matricule_key=? AND r.type_demande IN ('Stage rémunéré','Stage non rémunéré') LIMIT 1", (matricule_key,)).fetchone() is not None
+                edit_authorized_any = con.execute("SELECT 1 FROM autorisations_modification a JOIN demandes r ON r.id=a.demande_id WHERE a.matricule_key=? AND r.type_demande='Stage rémunéré' AND COALESCE(r.annulee, 0)=0 LIMIT 1", (matricule_key,)).fetchone() is not None
                 # Demande en cours (document signé pas encore déposé) : l'étudiant doit pouvoir la terminer.
                 open_pending = con.execute(
                     "SELECT 1 FROM demandes WHERE matricule=? AND COALESCE(type_demande,'Stage rémunéré')='Stage rémunéré' "
-                    "AND signed_pdf IS NULL LIMIT 1", (matricule_key,)
+                    "AND signed_pdf IS NULL AND COALESCE(annulee, 0)=0 LIMIT 1", (matricule_key,)
                 ).fetchone() is not None
 
-            if (clean_text(main_student.get("departement", "")).casefold() != DEPARTEMENT_TLC.casefold()
-                    and est_eligible_stage_remunere(main_student.get("departement"), main_student["promotion"])
-                    and favorable_previous_requests and not reapply_authorized and not open_pending and not edit_authorized_any):
+            if est_eligible_stage_remunere(main_student.get("departement"), main_student["promotion"]):
+                # ELT et TLC : le stage rémunéré reste le choix par défaut ; l'étudiant éligible peut aussi
+                # demander un stage non rémunéré ou une visite en entreprise.
+                st.success(
+                    f"Étudiant reconnu : {main_student['nom']} {main_student['prenom']} — "
+                    f"{main_student['promotion']} — stage rémunéré éligible."
+                )
+                selected_stage_type = st.radio(
+                    "Choisissez le type de demande",
+                    ["Stage rémunéré", "Stage non rémunéré", "Visite en entreprise"],
+                    index=0,
+                    horizontal=True,
+                    key=f"type_demande_eligible_{normalize_matricule(main_student['matricule'])}"
+                )
+            else:
+                st.warning(f"Votre promotion ({main_student['promotion']}) n'est pas éligible au stage rémunéré. Vous pouvez choisir une visite en entreprise ou un stage non rémunéré.")
+                selected_stage_type = st.radio(
+                    "Choisissez le type de demande",
+                    ["Visite en entreprise", "Stage non rémunéré"],
+                    horizontal=True,
+                    key=f"type_demande_non_eligible_{normalize_matricule(main_student['matricule'])}"
+                )
+                # Une décision favorable antérieure pour un stage rémunéré n'empêche pas
+                # l'étudiant de déposer une demande de visite ou de stage non rémunéré.
+
+            # Un avis favorable antérieur bloque uniquement un nouveau stage rémunéré ;
+            # il ne bloque ni le stage non rémunéré ni la visite.
+            if selected_stage_type == "Stage rémunéré" and favorable_previous_requests and reapply_authorized:
+                previous = favorable_previous_requests[0]
+                st.warning(
+                    "⚠️ Mention administrative : vous avez déjà obtenu un avis favorable "
+                    "pour un stage précédent. Une autorisation exceptionnelle vous permet "
+                    "de déposer cette nouvelle demande."
+                )
+                st.caption(f"Avis favorable précédent : STG-{int(previous['id']):05d} — "
+                           f"{previous.get('vice_dean_date') or 'date non renseignée'}.")
+            elif (selected_stage_type == "Stage rémunéré" and favorable_previous_requests
+                    and not open_pending and not edit_authorized_any):
                 previous = favorable_previous_requests[0]
                 st.error(
-                    "⛔ Un avis favorable a déjà été accordé pour ce matricule. "
-                    "Le dépôt d'une nouvelle demande de stage rémunéré est bloqué."
+                    "⛔ Un avis favorable a déjà été accordé pour un stage rémunéré avec ce matricule. "
+                    "Vous pouvez toutefois choisir un stage non rémunéré ou une visite en entreprise."
                 )
                 st.warning(
-                    f"**Étudiant :** {main_student['nom']} {main_student['prenom']}  \\n"
-                    f"**Matricule :** {main_student['matricule']}  \\n"
+                    f"**Étudiant :** {main_student['nom']} {main_student['prenom']}  \n"
+                    f"**Matricule :** {main_student['matricule']}  \n"
                     f"**Dossier précédent :** STG-{int(previous['id']):05d}"
                 )
                 st.write(f"**Organisme d'accueil :** {previous.get('entreprise') or 'Non renseigné'}")
@@ -2067,64 +2263,6 @@ if page == "Demande de stage":
                     "par l'administration, veuillez contacter le service responsable."
                 )
                 st.stop()
-            elif (clean_text(main_student.get("departement", "")).casefold() != DEPARTEMENT_TLC.casefold()
-                    and est_eligible_stage_remunere(main_student.get("departement"), main_student["promotion"])
-                    and favorable_previous_requests and reapply_authorized):
-                previous = favorable_previous_requests[0]
-                st.warning(
-                    "⚠️ Mention administrative : vous avez déjà obtenu un avis favorable "
-                    "pour un stage précédent. Une autorisation exceptionnelle vous permet "
-                    "de déposer cette nouvelle demande."
-                )
-                st.caption(f"Avis favorable précédent : STG-{int(previous['id']):05d} — "
-                           f"{previous.get('vice_dean_date') or 'date non renseignée'}.")
-
-            departement_etudiant = clean_text(main_student.get("departement", ""))
-            if departement_etudiant.casefold() == DEPARTEMENT_TLC.casefold():
-                # TLC : le stage rémunéré est le choix proposé par défaut, mais l'étudiant
-                # conserve également la possibilité de déposer un stage non rémunéré
-                # (notamment un deuxième stage) ou une demande de visite en entreprise.
-                st.success(
-                    f"Étudiant reconnu : {main_student['nom']} {main_student['prenom']} — "
-                    f"{main_student['promotion']} — stage rémunéré éligible."
-                )
-                selected_stage_type = st.radio(
-                    "Choisissez le type de demande",
-                    ["Stage rémunéré", "Stage non rémunéré", "Visite en entreprise"],
-                    index=0,
-                    horizontal=True,
-                    key=f"type_demande_tlc_{normalize_matricule(main_student['matricule'])}"
-                )
-            elif est_eligible_stage_remunere(main_student.get("departement"), main_student["promotion"]):
-                selected_stage_type = "Stage rémunéré"
-                st.success(f"Étudiant reconnu : {main_student['nom']} {main_student['prenom']} — {main_student['promotion']} — stage rémunéré autorisé.")
-            else:
-                st.warning(f"Votre promotion ({main_student['promotion']}) n'est pas éligible au stage rémunéré. Vous pouvez choisir une visite en entreprise ou un stage non rémunéré.")
-                selected_stage_type = st.radio(
-                    "Choisissez le type de demande",
-                    ["Visite en entreprise", "Stage non rémunéré"],
-                    horizontal=True,
-                    key=f"type_demande_non_eligible_{normalize_matricule(main_student['matricule'])}"
-                )
-                # Une décision favorable antérieure pour un stage rémunéré n'empêche pas
-                # l'étudiant de déposer une demande de visite ou de stage non rémunéré.
-
-            # Pour TLC, un avis favorable antérieur bloque uniquement un nouveau stage
-            # rémunéré ; il ne bloque pas le deuxième stage non rémunéré ni une visite.
-            if (clean_text(main_student.get("departement", "")).casefold() == DEPARTEMENT_TLC.casefold()
-                    and selected_stage_type == "Stage rémunéré"
-                    and favorable_previous_requests and not reapply_authorized
-                    and not open_pending and not edit_authorized_any):
-                previous = favorable_previous_requests[0]
-                st.error(
-                    "⛔ Un avis favorable a déjà été accordé pour un stage rémunéré avec ce matricule. "
-                    "Vous pouvez toutefois choisir un stage non rémunéré ou une visite en entreprise."
-                )
-                st.warning(
-                    f"**Dossier précédent :** STG-{int(previous['id']):05d} — "
-                    f"**Date de l'avis favorable :** {previous.get('vice_dean_date') or 'Non renseignée'}"
-                )
-                st.stop()
 
     pending_request = None
     if main_student and not main_student.get("est_en_conge_academique") and selected_stage_type in TYPES_DEMANDE_STAGE:
@@ -2133,7 +2271,7 @@ if page == "Demande de stage":
             row_pending = con.execute(
                 """SELECT r.* FROM demandes r
                    LEFT JOIN autorisations_modification a ON a.demande_id=r.id
-                   WHERE r.matricule=? AND r.type_demande=?
+                   WHERE r.matricule=? AND r.type_demande=? AND COALESCE(r.annulee, 0)=0
                      AND (r.signed_pdf IS NULL OR a.demande_id IS NOT NULL)
                    ORDER BY CASE WHEN a.demande_id IS NOT NULL THEN 0 ELSE 1 END, r.id DESC LIMIT 1""",
                 (normalize_matricule(main_student["matricule"]), selected_stage_type)
@@ -2214,7 +2352,7 @@ if page == "Demande de stage":
             with sqlite3.connect(DB_FILE) as con_c:
                 fav_c = favorable_dossiers_for(con_c, mk)
                 auth_c = con_c.execute("SELECT 1 FROM autorisations_nouveau_stage WHERE matricule_key=?", (mk,)).fetchone()
-            if fav_c and not auth_c and mk not in pending_by_matricule:
+            if selected_stage_type == "Stage rémunéré" and fav_c and not auth_c and mk not in pending_by_matricule:
                 companion_errors.append(f"{record['nom']} {record['prenom']} ({mk}) a déjà obtenu un avis favorable : "
                                         "il/elle ne peut pas être ajouté(e) à une nouvelle demande.")
                 continue
@@ -2430,6 +2568,8 @@ if page == "Demande de stage":
                         # Aucun CCP ni chèque barré ne doit être demandé/conservé pour un stage non rémunéré.
                         con.execute("UPDATE dossiers_etudiants SET ccp_number='', cheque_barre=NULL WHERE demande_id=?", (rid,))
                         con.execute("UPDATE demandes SET ccp_number='', cheque_barre=NULL WHERE id=?", (rid,))
+                    # Copie du formulaire généré, pour pouvoir le retélécharger à tout moment.
+                    con.execute("UPDATE demandes SET formulaire_pdf=? WHERE id=?", (sqlite3.Binary(pdf), rid))
                     # L'autorisation de redépôt est à usage unique : elle est consommée
                     # au moment où la nouvelle demande est effectivement enregistrée.
                     matricules_a_consumer = [main_student.get("matricule", "")]
@@ -2438,7 +2578,7 @@ if page == "Demande de stage":
                     )
                     for matricule_consume in matricules_a_consumer:
                         key_consume = normalize_matricule(matricule_consume)
-                        if key_consume:
+                        if key_consume and selected_stage_type == "Stage rémunéré":
                             con.execute("DELETE FROM autorisations_nouveau_stage WHERE matricule_key=?", (key_consume,))
                     con.commit()
                 st.session_state["active_request_id"] = rid
@@ -2447,7 +2587,8 @@ if page == "Demande de stage":
 
         # Étape de téléchargement puis téléversement du formulaire signé.
         active_id = st.session_state.get("active_request_id")
-        if active_id and st.session_state.get("active_pdf"):
+        if (active_id and st.session_state.get("active_pdf")
+                and demande_active_pour(active_id, main_student["matricule"], selected_stage_type)):
             st.markdown('<div class="section">5. Télécharger, faire signer et déposer le formulaire</div>', unsafe_allow_html=True)
             st.success(f"Formulaire généré — Référence {reference_demande(active_id, selected_stage_type)}.")
             st.download_button("⬇️ Télécharger le formulaire PDF à imprimer et faire signer",
@@ -2482,7 +2623,7 @@ if page == "Demande de stage":
         with sqlite3.connect(DB_FILE) as con_visit_lookup:
             visit_pending_row = con_visit_lookup.execute("""SELECT r.* FROM demandes r
                 LEFT JOIN autorisations_modification a ON a.demande_id=r.id
-                WHERE r.matricule=? AND r.type_demande='Visite en entreprise'
+                WHERE r.matricule=? AND r.type_demande='Visite en entreprise' AND COALESCE(r.annulee, 0)=0
                   AND (r.signed_pdf IS NULL OR a.demande_id IS NOT NULL)
                 ORDER BY CASE WHEN a.demande_id IS NOT NULL THEN 0 ELSE 1 END, r.id DESC LIMIT 1""",
                 (normalize_matricule(main_student['matricule']),)).fetchone()
@@ -2589,7 +2730,9 @@ if page == "Demande de stage":
                     st.session_state["last_visit_id"] = int(visit_id)
                     st.session_state["last_visit_docx"] = visit_docx
                     st.success(f"Votre demande de visite a été envoyée au Chef de département. Référence : VIS-{visit_id:05d}.")
-        if st.session_state.get("last_visit_id") and st.session_state.get("last_visit_docx"):
+        if (st.session_state.get("last_visit_id") and st.session_state.get("last_visit_docx")
+                and demande_active_pour(int(st.session_state["last_visit_id"]), main_student["matricule"],
+                                        "Visite en entreprise")):
             visit_id = int(st.session_state["last_visit_id"])
             st.download_button("⬇️ Télécharger le document officiel Visite.docx (déjà renseigné)",
                 data=st.session_state["last_visit_docx"],
@@ -2627,7 +2770,7 @@ elif page == "Administration":
         with sqlite3.connect(DB_FILE) as con:
             data = pd.read_sql_query("""SELECT id,date_soumission,departement,filiere,specialite,structure,matricule,nom,prenom,nom_arabe,prenom_arabe,promotion,
                 wilaya_residence,ville_naissance,wilaya_naissance,date_naissance,lieu_naissance,enseignant_superviseur,programme_stage,
-                entreprise,sujet_stage,type_demande,statut,signed_upload_date,chef_avis,chef_avis_date,participants_json FROM demandes
+                entreprise,sujet_stage,type_demande,statut,signed_upload_date,chef_avis,chef_avis_date,annulee,date_annulation,motif_annulation,participants_json FROM demandes
                 WHERE COALESCE(departement, ?) = ? ORDER BY id DESC""",con, params=(DEPARTEMENT_ELT, departement_admin))
         st.metric("Nombre total de demandes",len(data))
         st.caption("Historique global : toutes les demandes enregistrées (stages et visites), y compris celles dont le document signé n'a pas encore été téléversé.")
@@ -2665,7 +2808,8 @@ elif page == "Administration":
                 WHERE TRIM(COALESCE(d.vice_dean_avis, '')) = 'Avis favorable'
                   AND COALESCE(r.type_demande, 'Stage rémunéré') IN ('Stage rémunéré','Stage non rémunéré')
                   AND COALESCE(r.departement, ?) = ?
-                ORDER BY d.id DESC""", con, params=(DEPARTEMENT_ELT, departement_admin))
+                  AND (COALESCE(r.annulee, 0) = 0 OR ? = 0)
+                ORDER BY d.id DESC""", con, params=(DEPARTEMENT_ELT, departement_admin, int(ANNULATION_LIBERE_BLOCAGE)))
         if not approved_people_df.empty:
             approved_people_df = approved_people_df.drop_duplicates(subset=["Matricule"])
         st.markdown("### 🎓 Demandeurs ayant obtenu un avis favorable")
@@ -2686,7 +2830,7 @@ elif page == "Administration":
             st.info("Aucune demande enregistrée.")
         else:
             counts = situ_df["Situation"].value_counts()
-            cols_s = st.columns(4)
+            cols_s = st.columns(len(SITUATION_ORDER))
             for col_s, name_s in zip(cols_s, SITUATION_ORDER):
                 col_s.metric(name_s, int(counts.get(name_s, 0)))
             chosen = st.multiselect("Situations à inclure dans le fichier", SITUATION_ORDER, default=SITUATION_ORDER,
@@ -2701,6 +2845,8 @@ elif page == "Administration":
                                    f"Liste_demandeurs_stage_avis_{'TLC' if departement_admin == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="admin_excel_situations")
             else:
                 st.info("Sélectionnez au moins une situation.")
+
+        render_demandes_annulees(departement_admin, "admin")
 
         st.markdown("#### Autoriser exceptionnellement un nouveau dépôt")
         st.caption("Sélectionnez un bénéficiaire ayant déjà reçu un avis favorable. L'autorisation permet un seul nouveau dépôt et la plateforme affiche alors une mention rappelant l'avis favorable précédent.")
@@ -2896,9 +3042,11 @@ elif page == "Chef de département":
                 enseignant_superviseur, programme_stage, date_debut, date_fin, observations, statut,
                 signed_pdf IS NOT NULL AS document_signe, signed_upload_date AS date_televersement_document_signe,
                 chef_avis AS avis_chef_departement, chef_avis_date AS date_avis_chef_departement,
-                chef_observation AS observation_chef_departement FROM demandes
+                chef_observation AS observation_chef_departement,
+                COALESCE(annulee, 0) AS demande_annulee, date_annulation, motif_annulation FROM demandes
                 WHERE COALESCE(departement, ?) = ? ORDER BY id DESC""", con_hist_chef,
                 params=(DEPARTEMENT_ELT, departement_chef))
+        render_demandes_annulees(departement_chef, "chef")
         st.markdown("### 🗂️ Historique complet des demandeurs — stages et visites")
         st.dataframe(chef_history, use_container_width=True, hide_index=True)
         st.download_button("📊 Télécharger l'historique complet (Excel)", df_to_excel_bytes(chef_history, "Historique complet"),
@@ -2928,6 +3076,10 @@ elif page == "Chef de département":
                 dossiers = [dict(x) for x in con.execute(
                     "SELECT * FROM dossiers_etudiants WHERE demande_id=? ORDER BY id", (selected_chef,))]
             st.write(f"**Statut de la demande :** {rec.get('statut') or '—'}")
+            annulee_chef = bool(rec.get("annulee"))
+            if annulee_chef:
+                st.warning(f"🚫 Demande annulée par l'étudiant le {rec.get('date_annulation') or '—'}. "
+                           "Consultation uniquement.")
             if rec.get("signed_pdf"):
                 st.download_button("Télécharger la demande signée par l'étudiant", bytes(rec["signed_pdf"]),
                                    f"Demande_signee_{reference_demande(selected_chef, rec.get('type_demande'))}.pdf", "application/pdf",
@@ -2941,7 +3093,7 @@ elif page == "Chef de département":
                 observation_stage_chef = st.text_area("Observation du Chef de département", value=rec.get("chef_observation") or "", key=f"chef_stage_comment_{selected_chef}")
                 # Le Chef peut autoriser explicitement une édition, même après un avis favorable.
                 edit_reason = st.text_input("Motif de l'autorisation de modification (facultatif)", key=f"chef_edit_reason_{selected_chef}")
-                if st.button("✏️ Autoriser l'étudiant à modifier cette demande", key=f"chef_allow_edit_{selected_chef}"):
+                if st.button("✏️ Autoriser l'étudiant à modifier cette demande", key=f"chef_allow_edit_{selected_chef}", disabled=annulee_chef):
                     with sqlite3.connect(DB_FILE) as con_edit:
                         con_edit.execute("INSERT INTO autorisations_modification (demande_id,matricule_key,autorise_le,autorise_par,motif) VALUES (?,?,?,?,?) ON CONFLICT(demande_id) DO UPDATE SET matricule_key=excluded.matricule_key,autorise_le=excluded.autorise_le,autorise_par=excluded.autorise_par,motif=excluded.motif",
                             (selected_chef, normalize_matricule(rec.get("matricule", "")), datetime.now().isoformat(timespec="seconds"), "Chef de département", edit_reason.strip()))
@@ -2951,8 +3103,8 @@ elif page == "Chef de département":
                     st.success("Autorisation enregistrée. L'étudiant pourra modifier sa demande lors de sa prochaine connexion avec son matricule.")
                     st.rerun()
                 cs1, cs2 = st.columns(2)
-                stage_chef_fav = cs1.button("✅ Avis favorable du Chef", type="primary", key=f"chef_stage_fav_{selected_chef}", use_container_width=True)
-                stage_chef_def = cs2.button("❌ Avis défavorable du Chef", key=f"chef_stage_def_{selected_chef}", use_container_width=True)
+                stage_chef_fav = cs1.button("✅ Avis favorable du Chef", type="primary", key=f"chef_stage_fav_{selected_chef}", disabled=annulee_chef, use_container_width=True)
+                stage_chef_def = cs2.button("❌ Avis défavorable du Chef", key=f"chef_stage_def_{selected_chef}", disabled=annulee_chef, use_container_width=True)
                 if stage_chef_fav or stage_chef_def:
                     decision_chef = AVIS_CHEF_FAV if stage_chef_fav else AVIS_CHEF_DEF
                     date_decision_chef = datetime.now().isoformat(timespec="seconds")
@@ -2991,7 +3143,7 @@ elif page == "Chef de département":
                     dos["documents_date"] = stamp
 
                 if st.button("Générer les documents de TOUS les étudiants de cette demande", type="primary",
-                             key=f"gen_all_{selected_chef}"):
+                             key=f"gen_all_{selected_chef}", disabled=annulee_chef):
                     try:
                         for dos in dossiers:
                             generate_for(dos)
@@ -3005,18 +3157,21 @@ elif page == "Chef de département":
                     avis_def = (dos.get("vice_dean_avis") or "").strip() == AVIS_DEF
                     titre = f"{dos.get('nom') or ''} {dos.get('prenom') or ''} — {dos.get('matricule') or ''}"
                     with st.expander(("✅ " if avis_ok else "❌ " if avis_def else "⏳ ") + titre, expanded=True):
-                        st.write(f"**Numéro CCP :** {dos.get('ccp_number') or 'Non renseigné'}")
-                        if dos.get("cheque_barre"):
-                            cheque_bytes = bytes(dos["cheque_barre"])
-                            cheque_ext = ".pdf" if cheque_bytes.startswith(b"%PDF") else (".png" if cheque_bytes.startswith(b"\x89PNG") else ".jpg")
-                            cheque_mime = "application/pdf" if cheque_ext == ".pdf" else "image/png" if cheque_ext == ".png" else "image/jpeg"
-                            st.download_button("Télécharger le chèque barré", cheque_bytes,
-                                f"Cheque_barre_{reference_demande(selected_chef, rec.get('type_demande'))}_{dos['matricule_key']}{cheque_ext}", cheque_mime,
-                                key=f"chef_cheque_{dos['id']}")
+                        if (rec.get("type_demande") or "Stage rémunéré") == "Stage rémunéré":
+                            st.write(f"**Numéro CCP :** {dos.get('ccp_number') or 'Non renseigné'}")
+                            if dos.get("cheque_barre"):
+                                cheque_bytes = bytes(dos["cheque_barre"])
+                                cheque_ext = ".pdf" if cheque_bytes.startswith(b"%PDF") else (".png" if cheque_bytes.startswith(b"\x89PNG") else ".jpg")
+                                cheque_mime = "application/pdf" if cheque_ext == ".pdf" else "image/png" if cheque_ext == ".png" else "image/jpeg"
+                                st.download_button("Télécharger le chèque barré", cheque_bytes,
+                                    f"Cheque_barre_{reference_demande(selected_chef, rec.get('type_demande'))}_{dos['matricule_key']}{cheque_ext}", cheque_mime,
+                                    key=f"chef_cheque_{dos['id']}")
+                            else:
+                                st.warning("Chèque barré non fourni pour cet étudiant.")
                         else:
-                            st.warning("Chèque barré non fourni pour cet étudiant.")
+                            st.caption("Stage non rémunéré : ni CCP ni chèque barré.")
                         label_gen = "Régénérer les documents de cet étudiant" if dos.get("documents_docx") else "Générer les documents de cet étudiant"
-                        if st.button(label_gen, key=f"gen_{dos['id']}"):
+                        if st.button(label_gen, key=f"gen_{dos['id']}", disabled=annulee_chef):
                             try:
                                 generate_for(dos)
                                 st.success("Documents générés pour cet étudiant et transmis au Vice-doyen.")
@@ -3092,11 +3247,14 @@ elif page == "Chef de département":
                     st.success(f"Avis favorable du Chef de département déjà accordé le {selected_visit_row.get('chef_avis_date') or '—'}.")
                 elif avis_chef_actuel == AVIS_CHEF_DEF:
                     st.error(f"Avis défavorable du Chef de département rendu le {selected_visit_row.get('chef_avis_date') or '—'}.")
+                visite_annulee = bool(selected_visit_row.get("annulee"))
+                if visite_annulee:
+                    st.warning(f"🚫 Visite annulée par l'étudiant le {selected_visit_row.get('date_annulation') or '—'}.")
                 observation_chef = st.text_area("Observation du Chef de département",
                     value=selected_visit_row.get("chef_observation") or "",
                     key=f"chef_visit_comment_{selected_visit}")
                 visit_edit_reason = st.text_input("Motif d'autorisation de modification (visite)", key=f"chef_visit_edit_reason_{selected_visit}")
-                if st.button("✏️ Autoriser la modification de cette visite", key=f"chef_visit_allow_edit_{selected_visit}"):
+                if st.button("✏️ Autoriser la modification de cette visite", key=f"chef_visit_allow_edit_{selected_visit}", disabled=visite_annulee):
                     with sqlite3.connect(DB_FILE) as con_edit_visit:
                         con_edit_visit.execute("INSERT INTO autorisations_modification (demande_id,matricule_key,autorise_le,autorise_par,motif) VALUES (?,?,?,?,?) ON CONFLICT(demande_id) DO UPDATE SET matricule_key=excluded.matricule_key,autorise_le=excluded.autorise_le,autorise_par=excluded.autorise_par,motif=excluded.motif",
                             (selected_visit, normalize_matricule(selected_visit_row.get("matricule", "")), datetime.now().isoformat(timespec="seconds"), "Chef de département", visit_edit_reason.strip()))
@@ -3107,9 +3265,9 @@ elif page == "Chef de département":
                     st.rerun()
                 ca1, ca2 = st.columns(2)
                 chef_fav = ca1.button("✅ Accorder l'avis favorable", type="primary",
-                    key=f"chef_visit_fav_{selected_visit}", use_container_width=True)
+                    key=f"chef_visit_fav_{selected_visit}", disabled=visite_annulee, use_container_width=True)
                 chef_def = ca2.button("❌ Rendre un avis défavorable",
-                    key=f"chef_visit_def_{selected_visit}", use_container_width=True)
+                    key=f"chef_visit_def_{selected_visit}", disabled=visite_annulee, use_container_width=True)
                 if chef_fav or chef_def:
                     new_chef_avis = AVIS_CHEF_FAV if chef_fav else AVIS_CHEF_DEF
                     with sqlite3.connect(DB_FILE) as con:
@@ -3146,7 +3304,8 @@ elif page == "Vice-doyen":
             con.commit()
             # Un enregistrement PAR ÉTUDIANT : chacun reçoit son propre avis.
             vd_data = pd.read_sql_query("""SELECT d.id AS dossier_id, d.demande_id, d.matricule, d.nom, d.prenom,
-                d.documents_date, d.vice_dean_avis, d.vice_dean_comment, r.entreprise, r.statut, r.type_demande
+                d.documents_date, d.vice_dean_avis, d.vice_dean_comment, r.entreprise, r.statut, r.type_demande,
+                COALESCE(r.annulee, 0) AS annulee
                 FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
                 WHERE d.documents_docx IS NOT NULL AND COALESCE(r.chef_avis, '') = 'Avis favorable'
                   AND COALESCE(r.type_demande, '') IN ('Stage rémunéré','Stage non rémunéré')
@@ -3169,9 +3328,11 @@ elif page == "Vice-doyen":
                 enseignant_superviseur, programme_stage, date_debut, date_fin, observations, statut,
                 signed_pdf IS NOT NULL AS document_signe, signed_upload_date AS date_televersement_document_signe,
                 chef_avis AS avis_chef_departement, chef_avis_date AS date_avis_chef_departement,
-                chef_observation AS observation_chef_departement FROM demandes
+                chef_observation AS observation_chef_departement,
+                COALESCE(annulee, 0) AS demande_annulee, date_annulation, motif_annulation FROM demandes
                 WHERE COALESCE(departement, ?) = ? ORDER BY id DESC""", con_hist_vd,
                 params=(DEPARTEMENT_ELT, departement_vd))
+        render_demandes_annulees(departement_vd, "vd")
         st.markdown("### 🗂️ Historique complet des demandeurs — stages et visites")
         st.dataframe(vd_history, use_container_width=True, hide_index=True)
         st.download_button("📊 Télécharger l'historique complet (Excel)", df_to_excel_bytes(vd_history, "Historique complet"),
@@ -3189,20 +3350,22 @@ elif page == "Vice-doyen":
         else:
             avis_series = vd_data["vice_dean_avis"].fillna("").astype(str).str.strip()
             m1, m2, m3 = st.columns(3)
-            m1.metric("En attente d'avis", int((avis_series == "").sum()))
+            m1.metric("En attente d'avis", int(((avis_series == "") & (vd_data["annulee"] == 0)).sum()))
             m2.metric("Avis favorables", int((avis_series == AVIS_FAV).sum()))
             m3.metric("Avis défavorables", int((avis_series == AVIS_DEF).sum()))
             labels_vd = {}
             for _, r_vd in vd_data.iterrows():
                 a_vd = str(r_vd["vice_dean_avis"] or "").strip()
                 etat = "✅ Avis favorable" if a_vd == AVIS_FAV else "❌ Avis défavorable" if a_vd == AVIS_DEF else "⏳ En attente"
+                if r_vd["annulee"]:
+                    etat = "🚫 Demande annulée"
                 labels_vd[int(r_vd["dossier_id"])] = (
                     f"{reference_demande(int(r_vd['demande_id']), r_vd['type_demande'])} — {r_vd['nom']} {r_vd['prenom']} ({r_vd['matricule']}) — {etat}")
             selected_vd = st.selectbox("Étudiant / dossier à examiner", list(labels_vd.keys()),
                                        format_func=lambda x: labels_vd.get(x, str(x)))
             with sqlite3.connect(DB_FILE) as con:
                 row_vd = con.execute("""SELECT d.documents_docx, d.vice_dean_avis, d.vice_dean_comment, d.demande_id,
-                    d.matricule, d.nom, d.prenom, r.type_demande FROM dossiers_etudiants d
+                    d.matricule, d.nom, d.prenom, r.type_demande, r.annulee FROM dossiers_etudiants d
                     JOIN demandes r ON r.id=d.demande_id WHERE d.id=?""", (selected_vd,)).fetchone()
             if row_vd and row_vd[0]:
                 st.markdown(f"**Étudiant :** {row_vd[5]} {row_vd[6]} — {row_vd[4]}")
@@ -3210,6 +3373,9 @@ elif page == "Vice-doyen":
                     f"Documents_stage_{reference_demande(int(row_vd[3]), row_vd[7])}_{normalize_matricule(row_vd[4])}.docx",
                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     key=f"vd_dl_{selected_vd}")
+                annulee_vd = bool(row_vd[8])
+                if annulee_vd:
+                    st.warning("🚫 Demande annulée par l'étudiant : consultation uniquement.")
                 current_avis = (row_vd[1] or "").strip()
                 st.write("Avis actuel :", current_avis or "En attente")
                 if current_avis == AVIS_FAV:
@@ -3223,8 +3389,8 @@ elif page == "Vice-doyen":
                     comment_vd = st.text_area("Observation / motif du Vice-doyen", value=row_vd[2] or "", key=f"vd_comment_{selected_vd}")
                     b_fav, b_def = st.columns(2)
                     click_fav = b_fav.button("✅ Accorder un avis favorable à cet étudiant", type="primary",
-                                             key=f"vd_ok_{selected_vd}", use_container_width=True)
-                    click_def = b_def.button("❌ Rendre un avis défavorable", key=f"vd_ko_{selected_vd}",
+                                             key=f"vd_ok_{selected_vd}", disabled=annulee_vd, use_container_width=True)
+                    click_def = b_def.button("❌ Rendre un avis défavorable", key=f"vd_ko_{selected_vd}", disabled=annulee_vd,
                                              use_container_width=True)
                     if click_def and not comment_vd.strip():
                         st.error("Veuillez indiquer le motif de l'avis défavorable dans l'observation.")
@@ -3237,7 +3403,7 @@ elif page == "Vice-doyen":
                                 WHERE id=?""", (nouvel_avis, vd_decision_stamp,
                                                 comment_vd, selected_vd))
                             con.execute("INSERT INTO historique_evenements (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details) VALUES (?,?,?,?,?,?,?,?,?)",
-                                (int(row_vd[3]), row_vd[2], row_vd[5], row_vd[6], "Avis du Vice-doyen enregistré", vd_decision_stamp, "Vice-doyen", nouvel_avis, comment_vd))
+                                (int(row_vd[3]), row_vd[4], row_vd[5], row_vd[6], "Avis du Vice-doyen enregistré", vd_decision_stamp, "Vice-doyen", nouvel_avis, comment_vd))
                             refresh_request_status(con, int(row_vd[3]))
                             con.commit()
                         if click_fav:
