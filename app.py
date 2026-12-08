@@ -1716,6 +1716,8 @@ def render_mes_demandes(student):
     with sqlite3.connect(DB_FILE) as con:
         demandes = demandes_de_l_etudiant(con, key)
     if not demandes:
+        st.markdown("#### 🗑️ Annuler une demande")
+        st.info("Aucune demande n'est enregistrée pour ce matricule : il n'y a rien à annuler pour le moment.")
         return
 
     def libelle(rec):
@@ -1746,7 +1748,8 @@ def render_mes_demandes(student):
                 st.download_button(label, bytes(contenu), nom, mime, key=f"mes_{genre}_{rec['id']}_{key}")
 
     annulables = {rec["id"]: rec for rec in demandes if rec["principal"] and not rec["annulee"]}
-    with st.expander("🗑️ Annuler une demande"):
+    with st.container(border=True):
+        st.markdown("#### 🗑️ Annuler une demande")
         st.caption("Vous pouvez annuler une demande quels que soient son type, sa date de dépôt et son état. "
                    "Elle reste conservée dans l'historique. L'annulation d'une demande en groupe concerne tous "
                    "ses participants et ne peut être faite que par le demandeur principal.")
@@ -2073,11 +2076,25 @@ if not permanent_teachers:
 
 with st.sidebar:
     st.header("Navigation")
-    page = st.radio("Rubrique", ["Demande de stage", "Chef de département", "Vice-doyen", "Administration"])
+    page = st.radio("Rubrique", ["Demande de stage", "🗑️ Annuler une demande", "Chef de département", "Vice-doyen",
+                                 "Administration"])
     st.divider()
     st.caption("FGE • 2026-2027")
 
-if page == "Demande de stage":
+if page == "🗑️ Annuler une demande":
+    st.title("Annuler une demande")
+    matricule_annulation = st.text_input("Votre matricule étudiant", key="annulation_matricule",
+                                         placeholder="Saisissez votre matricule officiel, puis appuyez sur Entrée")
+    if matricule_annulation.strip():
+        trouve = students[students["_matricule_key"] == normalize_matricule(matricule_annulation)]
+        if trouve.empty:
+            st.error("Matricule introuvable dans le fichier source.")
+        else:
+            etudiant = student_record(trouve.iloc[0])
+            st.success(f"{etudiant['nom']} {etudiant['prenom']} — {etudiant['promotion']}")
+            render_mes_demandes(etudiant)
+
+elif page == "Demande de stage":
     st.markdown('<div class="section">1. Département et identification du demandeur principal</div>', unsafe_allow_html=True)
     if LOGO_FILE:
         logo_col, dept_col = st.columns([2, 5], vertical_alignment="center")
@@ -2729,7 +2746,11 @@ if page == "Demande de stage":
                         con.commit()
                     st.session_state["last_visit_id"] = int(visit_id)
                     st.session_state["last_visit_docx"] = visit_docx
-                    st.success(f"Votre demande de visite a été envoyée au Chef de département. Référence : VIS-{visit_id:05d}.")
+                    st.session_state["visite_flash"] = (
+                        f"Votre demande de visite a été envoyée au Chef de département. Référence : VIS-{visit_id:05d}.")
+                    st.rerun()
+        if st.session_state.get("visite_flash"):
+            st.success(st.session_state.pop("visite_flash"))
         if (st.session_state.get("last_visit_id") and st.session_state.get("last_visit_docx")
                 and demande_active_pour(int(st.session_state["last_visit_id"]), main_student["matricule"],
                                         "Visite en entreprise")):
