@@ -1716,8 +1716,13 @@ def render_mes_demandes(student):
     with sqlite3.connect(DB_FILE) as con:
         demandes = demandes_de_l_etudiant(con, key)
     if not demandes:
-        st.markdown("#### 🗑️ Annuler une demande")
-        st.info("Aucune demande n'est enregistrée pour ce matricule : il n'y a rien à annuler pour le moment.")
+        with st.container(border=True):
+            st.markdown("#### 🗑️ Annuler une demande")
+            st.selectbox("Sélectionnez le stage ou la demande à annuler", ["Aucune demande enregistrée"],
+                         disabled=True, key=f"annul_vide_{key}")
+            st.button("❌ Annuler", disabled=True, key=f"annul_btn_vide_{key}")
+            st.caption("Le bouton s'active dès qu'une demande est enregistrée : après « Générer le formulaire à "
+                       "faire signer » pour un stage, ou après l'envoi d'une demande de visite.")
         return
 
     def libelle(rec):
@@ -1757,13 +1762,13 @@ def render_mes_demandes(student):
             st.info("Pour les demandes où vous êtes participant, contactez le demandeur principal.")
         if not annulables:
             st.write("Aucune demande à annuler.")
+            st.button("❌ Annuler", disabled=True, key=f"annul_btn_aucune_{key}")
             return
-        rid = st.selectbox("Demande à annuler", list(annulables), format_func=lambda x: libelle(annulables[x]),
+        rid = st.selectbox("Sélectionnez le stage ou la demande à annuler", list(annulables), format_func=lambda x: libelle(annulables[x]),
                            key=f"annul_sel_{key}")
         motif = st.text_input("Motif de l'annulation (facultatif)", key=f"annul_motif_{key}_{rid}")
-        confirme = st.checkbox("Je confirme l'annulation de cette demande (action définitive).",
-                               key=f"annul_ok_{key}_{rid}")
-        if st.button("🗑️ Annuler cette demande", disabled=not confirme, key=f"annul_btn_{key}_{rid}"):
+        st.caption("⚠️ L'annulation est immédiate et définitive.")
+        if st.button("❌ Annuler", type="primary", key=f"annul_btn_{key}_{rid}"):
             with sqlite3.connect(DB_FILE) as con:
                 ok = annuler_demande(con, rid, key, motif)
                 con.commit()
