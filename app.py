@@ -852,8 +852,9 @@ def fix_attestation_inscription(doc, promotion, student=None):
             paragraph.text = new_text
 
 def supprimer_paragraphe_retribution_maitres(doc):
-    """Article 6 (Conditions diverses) : supprime le paragraphe
-    « -Rémunération des maîtres de stage Les maîtres de stage perçoivent une rétribution servie par l'établissement de
+    """Article 6 (Conditions diverses) : supprime le sous-titre
+    « -Rémunération des maîtres de stage » et le paragraphe
+    « Les maîtres de stage perçoivent une rétribution servie par l'établissement de
     l'enseignement supérieur conformément à la réglementation en vigueur. »
     Parcourt tout le corps du document (y compris tableaux et zones de texte)."""
     def _norm(t):
