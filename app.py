@@ -2,7 +2,7 @@
 """Plateforme des stages professionnels et visites en entreprise — FGE 2026-2027."""
 from pathlib import Path
 from datetime import date, datetime, timedelta
-import os, re, sqlite3, json, io, shutil
+import os, re, sqlite3, json, io, shutil, unicodedata, time
 import html
 import base64, zlib, tempfile
 from docx import Document
@@ -58,6 +58,15 @@ if not TEACHERS_FILE.exists():
     if candidates:
         TEACHERS_FILE = candidates[0]
 DB_FILE = APP_DIR / "demandes_stages.db"
+
+
+def db_connect():
+    """Connexion SQLite tolérante aux accès simultanés : attend jusqu'à 60 s qu'un autre
+    utilisateur ou une migration libère la base au lieu de lever « database is locked »."""
+    con = sqlite3.connect(DB_FILE, timeout=60)
+    con.execute("PRAGMA busy_timeout = 60000")
+    return con
+
 CONVENTION_TEMPLATE = APP_DIR / "conventions.docx"
 SHEET_NAME = "Feuille1"
 DEPARTEMENT_ELT = "Département d’électrotechnique"
@@ -877,6 +886,39 @@ def supprimer_paragraphe_retribution_maitres(doc):
     return len(cibles)
 
 
+def supprimer_sous_titre_remuneration_maitres(doc):
+    """Article 6 (Conditions diverses) : supprime le sous-titre
+    « Rémunération des maîtres de stage » (seul sur son paragraphe, avec ou sans numérotation,
+    ponctuation ou mise en forme). Parcourt tout le corps du document, y compris les tableaux
+    et les zones de texte. Retourne le nombre de paragraphes supprimés."""
+    def _cle(t):
+        t = unicodedata.normalize("NFKD", (t or "").replace("\u2019", "'").replace("\xa0", " "))
+        t = "".join(c for c in t if not unicodedata.combining(c)).lower()
+        return re.sub(r"\s+", " ", t).strip()
+    motif = re.compile(r"^(?:[a-z]\s*[\).]|[\W\d_])*remuneration des maitres de stage[\W_]*$")
+    cibles = []
+    for p in doc.element.body.iter(qn("w:p")):
+        morceaux = []
+        for node in p.iter():
+            if node.tag == qn("w:t"):
+                morceaux.append(node.text or "")
+            elif node.tag == qn("w:tab"):
+                morceaux.append(" ")
+        if motif.match(_cle("".join(morceaux))):
+            cibles.append(p)
+    for p in cibles:
+        parent = p.getparent()
+        if parent is None:
+            continue
+        # Une cellule de tableau ou une zone de texte doit conserver au moins un paragraphe.
+        if parent.tag in (qn("w:tc"), qn("w:txbxContent")) and len(parent.findall(qn("w:p"))) == 1:
+            for t in p.iter(qn("w:t")):
+                t.text = ""
+        else:
+            parent.remove(p)
+    return len(cibles)
+
+
 def build_three_stage_documents(request_data, student, nb_participants=1):
     """Remplit le modèle institutionnel (assiduité + convention + attestation) pour UN SEUL étudiant.
 
@@ -959,6 +1001,7 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
     fix_stage_passage(doc, full_name, promotion, student=s)
     fix_attestation_inscription(doc, promotion, student=s)
     supprimer_paragraphe_retribution_maitres(doc)
+    supprimer_sous_titre_remuneration_maitres(doc)
 
     # Identifier explicitement la nature du stage dans le dossier documentaire
     # généré par le Chef de département (un fichier regroupant les formulaires).
@@ -1061,7 +1104,7 @@ def date_fr_visit(value):
 
 
 def init_db():
-    with sqlite3.connect(DB_FILE) as con:
+    with db_connect() as con:
         con.execute("""
         CREATE TABLE IF NOT EXISTS demandes (
           id INTEGER PRIMARY KEY AUTOINCREMENT, date_soumission TEXT NOT NULL,
@@ -1727,7 +1770,7 @@ def annuler_demande(con, rid, matricule, motif=""):
 
 def demande_active_pour(rid, matricule, type_demande):
     """La demande affichée en session appartient bien à cet étudiant, à ce type, et n'est pas annulée."""
-    with sqlite3.connect(DB_FILE) as con:
+    with db_connect() as con:
         row = con.execute("SELECT matricule, type_demande, COALESCE(annulee, 0) FROM demandes WHERE id=?",
                           (rid,)).fetchone()
     return bool(row and normalize_matricule(row[0]) == normalize_matricule(matricule)
@@ -1740,7 +1783,7 @@ def render_mes_demandes(student):
     flash = st.session_state.pop("annulation_flash", None)
     if flash:
         st.success(flash)
-    with sqlite3.connect(DB_FILE) as con:
+    with db_connect() as con:
         demandes = demandes_de_l_etudiant(con, key)
     if not demandes:
         with st.container(border=True):
@@ -1796,7 +1839,7 @@ def render_mes_demandes(student):
         motif = st.text_input("Motif de l'annulation (facultatif)", key=f"annul_motif_{key}_{rid}")
         st.caption("⚠️ L'annulation est immédiate et définitive.")
         if st.button("❌ Annuler", type="primary", key=f"annul_btn_{key}_{rid}"):
-            with sqlite3.connect(DB_FILE) as con:
+            with db_connect() as con:
                 ok = annuler_demande(con, rid, key, motif)
                 con.commit()
             if ok:
@@ -1810,7 +1853,7 @@ def render_mes_demandes(student):
 
 def render_demandes_annulees(departement, prefix):
     """Liste des demandes annulées (espaces administratifs) avec export Excel."""
-    with sqlite3.connect(DB_FILE) as con:
+    with db_connect() as con:
         df = pd.read_sql_query("""SELECT id, type_demande, matricule, nom, prenom, promotion, entreprise,
             date_soumission, date_annulation, motif_annulation, statut_avant_annulation, chef_avis
             FROM demandes WHERE COALESCE(annulee, 0)=1 AND COALESCE(departement, ?) = ?
@@ -2111,7 +2154,7 @@ def migrer_archive_retrait_remunere():
     if not DB_FILE.exists():
         return None
     bilan = {"pdf_regeneres": 0, "pdf_ignores": [], "docx_corriges": 0, "erreurs": []}
-    with sqlite3.connect(DB_FILE, timeout=60) as con:
+    with db_connect() as con:
         con.execute("""CREATE TABLE IF NOT EXISTS migrations_appliquees (
             nom TEXT PRIMARY KEY, date_application TEXT, details TEXT)""")
         con.commit()
@@ -2172,7 +2215,90 @@ def migrer_archive_retrait_remunere():
             con.commit()
     return bilan
 
-init_db()
+NOM_MIGRATION_RETRAIT_SOUS_TITRE = "retrait_sous_titre_remuneration_maitres_article6_v1"
+
+def migrer_archive_retrait_sous_titre_remuneration():
+    """Applique UNE SEULE FOIS aux trois documents de stage (DOCX) déjà enregistrés la suppression
+    du sous-titre « Rémunération des maîtres de stage » de l'article 6. Toutes les autres
+    informations restent intactes. Le document signé téléversé par l'étudiant (scan) n'est jamais
+    modifié. Une sauvegarde de la base est faite avant toute modification.
+    Le calcul des corrections se fait en LECTURE SEULE : le verrou d'écriture n'est pris que
+    pendant l'enregistrement final (quelques millisecondes), pour ne jamais bloquer les autres sessions."""
+    if not DB_FILE.exists():
+        return None
+    bilan = {"docx_corriges": 0, "erreurs": []}
+    with db_connect() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS migrations_appliquees (
+            nom TEXT PRIMARY KEY, date_application TEXT, details TEXT)""")
+        con.commit()
+        if con.execute("SELECT 1 FROM migrations_appliquees WHERE nom=?", (NOM_MIGRATION_RETRAIT_SOUS_TITRE,)).fetchone():
+            return None
+    # Phase 1 : lecture seule et calcul des documents corrigés en mémoire.
+    corrections = []
+    lecture = db_connect()
+    try:
+        for table in ("dossiers_etudiants", "demandes"):
+            try:
+                ids = [r[0] for r in lecture.execute(f"SELECT id FROM {table} WHERE documents_docx IS NOT NULL").fetchall()]
+            except Exception as exc:
+                bilan["erreurs"].append(f"Table {table} : {exc}")
+                continue
+            for rid in ids:
+                try:
+                    blob = lecture.execute(f"SELECT documents_docx FROM {table} WHERE id=?", (rid,)).fetchone()[0]
+                    d = Document(io.BytesIO(bytes(blob)))
+                    if supprimer_sous_titre_remuneration_maitres(d):
+                        out = io.BytesIO()
+                        d.save(out)
+                        corrections.append((table, rid, out.getvalue()))
+                except Exception as exc:
+                    bilan["erreurs"].append(f"DOCX {table} {rid} : {exc}")
+    finally:
+        lecture.close()
+    if corrections:
+        sauvegarde = DB_FILE.with_name(DB_FILE.name + ".sauvegarde_avant_retrait_sous_titre_remuneration")
+        if not sauvegarde.exists():
+            shutil.copyfile(DB_FILE, sauvegarde)
+    # Phase 2 : écriture courte.
+    with db_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if con.execute("SELECT 1 FROM migrations_appliquees WHERE nom=?", (NOM_MIGRATION_RETRAIT_SOUS_TITRE,)).fetchone():
+            con.rollback()
+            return None
+        for table, rid, data in corrections:
+            con.execute(f"UPDATE {table} SET documents_docx=? WHERE id=?", (sqlite3.Binary(data), rid))
+            bilan["docx_corriges"] += 1
+        if not bilan["erreurs"]:  # sinon la migration sera retentée au prochain démarrage
+            con.execute("INSERT INTO migrations_appliquees (nom, date_application, details) VALUES (?,?,?)",
+                        (NOM_MIGRATION_RETRAIT_SOUS_TITRE, datetime.now().isoformat(timespec="seconds"),
+                         json.dumps(bilan, ensure_ascii=False)))
+        con.commit()
+    return bilan
+
+def _init_db_avec_reprises():
+    """Lance init_db() en réessayant si la base est momentanément verrouillée par une autre session.
+    En cas d'échec définitif, affiche le vrai message d'erreur (Streamlit le masque sinon)."""
+    derniere = None
+    for _ in range(6):
+        try:
+            init_db()
+            return
+        except sqlite3.OperationalError as exc:
+            derniere = exc
+            if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                break
+            time.sleep(5)
+    dossier = DB_FILE.parent
+    st.error(f"Base de données inaccessible : {derniere}")
+    st.caption(f"Fichier : {DB_FILE} — existe : {DB_FILE.exists()} — "
+               f"écriture fichier : {os.access(DB_FILE, os.W_OK) if DB_FILE.exists() else 'n/a'} — "
+               f"écriture dossier : {os.access(dossier, os.W_OK)} — "
+               f"taille : {DB_FILE.stat().st_size if DB_FILE.exists() else 0} octets")
+    st.info("Si le message indique « database is locked » : redémarrez l'application (Manage app > Reboot). "
+            "S'il indique « readonly » ou « unable to open » : vérifiez les droits d'écriture du dossier.")
+    st.stop()
+
+_init_db_avec_reprises()
 if not SOURCE_FILE.exists():
     st.error(f"Fichier source introuvable : {SOURCE_FILE.name}. Placez-le à côté de app.py.")
     st.stop()
@@ -2198,6 +2324,15 @@ try:
                  f"{_bilan_archive['docx_corriges']} dossier(s) de documents corrigés.")
 except Exception as _exc_archive:
     st.warning(f"Mise à jour de l'archive non appliquée (elle sera retentée) : {_exc_archive}")
+
+# Mise à jour unique de l'archive (article 6 sans le sous-titre « Rémunération des maîtres de stage »).
+try:
+    _bilan_sous_titre = migrer_archive_retrait_sous_titre_remuneration()
+    if _bilan_sous_titre and _bilan_sous_titre["docx_corriges"]:
+        st.toast(f"Archive mise à jour : {_bilan_sous_titre['docx_corriges']} dossier(s) de documents corrigé(s) "
+                 "(sous-titre « Rémunération des maîtres de stage » retiré de l'article 6).")
+except Exception as _exc_sous_titre:
+    st.warning(f"Mise à jour de l'archive (sous-titre article 6) non appliquée (elle sera retentée) : {_exc_sous_titre}")
 
 with st.sidebar:
     st.header("Navigation")
@@ -2245,7 +2380,7 @@ elif page == "Demande de stage":
                 st.stop()
 
             # Mes demandes et l'avis rendu pour MOI (hors CCP) + export Excel.
-            with sqlite3.connect(DB_FILE) as con_x:
+            with db_connect() as con_x:
                 my_df = dossiers_export_df(con_x, "d.matricule_key=?", (normalize_matricule(main_student["matricule"]),),
                                            include_ccp=False)
             if not my_df.empty:
@@ -2258,7 +2393,7 @@ elif page == "Demande de stage":
                     st.info("Un avis défavorable a été rendu pour une de vos demandes précédentes : vous pouvez déposer une nouvelle demande.")
 
             # Documents de stage préremplis et téléchargeables immédiatement par l'étudiant.
-            with sqlite3.connect(DB_FILE) as con_docs:
+            with db_connect() as con_docs:
                 latest_stage = con_docs.execute("""SELECT r.id, r.type_demande, r.entreprise, r.statut,
                     d.documents_docx, d.documents_date, d.matricule
                     FROM demandes r JOIN dossiers_etudiants d ON d.demande_id=r.id
@@ -2278,7 +2413,7 @@ elif page == "Demande de stage":
                     st.caption(f"Générés le : {latest_stage[5] or '—'} | Statut administratif : {latest_stage[3] or '—'}")
 
             # Historique global personnel : stages ET visites, avec statut du document signé.
-            with sqlite3.connect(DB_FILE) as con_hist:
+            with db_connect() as con_hist:
                 all_my_requests = pd.read_sql_query("""SELECT
                     r.id AS reference_interne, r.date_soumission AS date_demande,
                     r.departement, COALESCE(d.matricule, r.matricule) AS matricule,
@@ -2309,7 +2444,7 @@ elif page == "Demande de stage":
                         f"Historique_demandes_{normalize_matricule(main_student['matricule'])}.xlsx",
                         XLSX_MIME, key=f"student_all_history_{normalize_matricule(main_student['matricule'])}")
             # Le demandeur peut retrouver et télécharger à nouveau son dernier document signé.
-            with sqlite3.connect(DB_FILE) as con_signed_student:
+            with db_connect() as con_signed_student:
                 last_signed = con_signed_student.execute("""SELECT id,type_demande,signed_pdf,signed_upload_date,statut
                     FROM demandes WHERE matricule=? AND signed_pdf IS NOT NULL ORDER BY id DESC LIMIT 1""",
                     (normalize_matricule(main_student["matricule"]),)).fetchone()
@@ -2334,7 +2469,7 @@ elif page == "Demande de stage":
             # Blocage INDIVIDUEL : seul l'étudiant ayant lui-même reçu un avis favorable est bloqué.
             # Le co-stagiaire d'un binôme n'est pas concerné tant que son propre dossier n'a pas d'avis favorable.
             matricule_key = normalize_matricule(main_student["matricule"])
-            with sqlite3.connect(DB_FILE) as con:
+            with db_connect() as con:
                 reapply_authorized = con.execute(
                     "SELECT 1 FROM autorisations_nouveau_stage WHERE matricule_key=?",
                     (matricule_key,)
@@ -2409,7 +2544,7 @@ elif page == "Demande de stage":
     pending_request = None
     if main_student and not main_student.get("est_en_conge_academique") and selected_stage_type in TYPES_DEMANDE_STAGE:
         # Reprendre une demande inachevée OU une demande dont le Chef a autorisé la modification.
-        with sqlite3.connect(DB_FILE) as con:
+        with db_connect() as con:
             row_pending = con.execute(
                 """SELECT r.* FROM demandes r
                    LEFT JOIN autorisations_modification a ON a.demande_id=r.id
@@ -2423,14 +2558,14 @@ elif page == "Demande de stage":
                 pending_request = dict(zip(cols_pending, row_pending))
         saved_dossiers = {}
         if pending_request:
-            with sqlite3.connect(DB_FILE) as con:
+            with db_connect() as con:
                 ensure_dossiers(con, pending_request["id"])
                 con.commit()
                 for r_sd in con.execute("SELECT matricule_key, ccp_number, cheque_barre IS NOT NULL FROM dossiers_etudiants WHERE demande_id=?",
                                         (pending_request["id"],)):
                     saved_dossiers[r_sd[0]] = {"ccp_number": r_sd[1] or "", "has_cheque": bool(r_sd[2])}
         if pending_request:
-            with sqlite3.connect(DB_FILE) as con_auth:
+            with db_connect() as con_auth:
                 edit_auth = con_auth.execute("SELECT autorise_le, motif FROM autorisations_modification WHERE demande_id=?", (pending_request['id'],)).fetchone()
             if pending_request.get("signed_pdf") and edit_auth:
                 st.warning(f"✏️ Le Chef de département vous a autorisé à modifier cette demande le {edit_auth[0]}. Après modification, vous devrez générer et téléverser à nouveau le document signé.")
@@ -2491,7 +2626,7 @@ elif page == "Demande de stage":
             if selected_stage_type == "Stage rémunéré" and not est_eligible_stage_remunere(record.get("departement"), record["promotion"]):
                 companion_errors.append(f"{record['nom']} {record['prenom']} ({record['promotion']}) n'est pas éligible au stage rémunéré.")
                 continue
-            with sqlite3.connect(DB_FILE) as con_c:
+            with db_connect() as con_c:
                 fav_c = favorable_dossiers_for(con_c, mk)
                 auth_c = con_c.execute("SELECT 1 FROM autorisations_nouveau_stage WHERE matricule_key=?", (mk,)).fetchone()
             if selected_stage_type == "Stage rémunéré" and fav_c and not auth_c and mk not in pending_by_matricule:
@@ -2635,7 +2770,7 @@ elif page == "Demande de stage":
                        "ccp_number":main_ccp,
                        "adresse_domicile":main_student.get("adresse_domicile", "")}
                 pdf = build_request_pdf(req, participants)
-                with sqlite3.connect(DB_FILE) as con:
+                with db_connect() as con:
                     values = (req["departement"], main_student["nom"], main_student["prenom"],
                         main_student["nom_arabe"], main_student["prenom_arabe"], main_student["promotion"],
                         main_student["groupe"], main_student["sous_groupe"], main_student["telephone"], main_student["email"],
@@ -2749,7 +2884,7 @@ elif page == "Demande de stage":
                         if not content.startswith(b"%PDF"):
                             st.error("Le fichier téléversé ne semble pas être un PDF valide.")
                         else:
-                            with sqlite3.connect(DB_FILE) as con:
+                            with db_connect() as con:
                                 upload_stamp = datetime.now().isoformat(timespec="seconds")
                                 con.execute("UPDATE demandes SET signed_pdf=?, signed_upload_date=?, statut=? WHERE id=?",
                                             (sqlite3.Binary(content), upload_stamp, "En attente de l’avis du Chef de département", active_id))
@@ -2762,7 +2897,7 @@ elif page == "Demande de stage":
                             st.info("Votre demande signée est enregistrée et reste en attente de l’avis du Chef de département. Elle est visible dans les espaces Étudiant, Chef de département, Vice-doyen et Administration.")
     elif main_student and selected_stage_type == "Visite en entreprise":
         st.markdown('<div class="section">2. Demande de visite en entreprise</div>', unsafe_allow_html=True)
-        with sqlite3.connect(DB_FILE) as con_visit_lookup:
+        with db_connect() as con_visit_lookup:
             visit_pending_row = con_visit_lookup.execute("""SELECT r.* FROM demandes r
                 LEFT JOIN autorisations_modification a ON a.demande_id=r.id
                 WHERE r.matricule=? AND r.type_demande='Visite en entreprise' AND COALESCE(r.annulee, 0)=0
@@ -2773,7 +2908,7 @@ elif page == "Demande de stage":
         visit_pending = dict(zip(visit_cols, visit_pending_row)) if visit_pending_row else None
         visit_edit_authorized = False
         if visit_pending:
-            with sqlite3.connect(DB_FILE) as con_visit_auth:
+            with db_connect() as con_visit_auth:
                 visit_edit_authorized = con_visit_auth.execute("SELECT 1 FROM autorisations_modification WHERE demande_id=?", (visit_pending['id'],)).fetchone() is not None
             if visit_pending.get('signed_pdf') and visit_edit_authorized:
                 st.warning("Le Chef de département a autorisé la modification de cette visite. Après modification, vous devrez télécharger et téléverser à nouveau le document signé.")
@@ -2836,7 +2971,7 @@ elif page == "Demande de stage":
                 except Exception as exc:
                     st.error(f"Impossible de générer le document Visite.docx : {exc}")
                 else:
-                    with sqlite3.connect(DB_FILE) as con:
+                    with db_connect() as con:
                         if visit_pending:
                             visit_id = int(visit_pending["id"])
                             con.execute("""UPDATE demandes SET departement=?,filiere=?,structure=?,nom=?,prenom=?,date_naissance=?,lieu_naissance=?,
@@ -2894,7 +3029,7 @@ elif page == "Demande de stage":
                 elif not signed_visit.getvalue().startswith(b"%PDF"):
                     st.error("Le fichier téléversé ne semble pas être un PDF valide.")
                 elif st.button("📨 Déposer le document de visite signé", type="primary", key=f"submit_signed_visit_{visit_id}"):
-                    with sqlite3.connect(DB_FILE) as con:
+                    with db_connect() as con:
                         visit_upload_stamp = datetime.now().isoformat(timespec="seconds")
                         con.execute("UPDATE demandes SET signed_pdf=?, signed_upload_date=?, statut=? WHERE id=? AND type_demande='Visite en entreprise'",
                             (sqlite3.Binary(signed_visit.getvalue()), visit_upload_stamp, "Document de visite signé déposé — en attente de l’avis du Chef de département", visit_id))
@@ -2913,7 +3048,7 @@ elif page == "Administration":
         departement_admin = st.selectbox("Département à afficher", DEPARTEMENTS_FGE, key="admin_department_filter")
         render_stage_dashboard(students, DB_FILE, "admin", departement=departement_admin)
         st.divider()
-        with sqlite3.connect(DB_FILE) as con:
+        with db_connect() as con:
             data = pd.read_sql_query("""SELECT id,date_soumission,departement,filiere,specialite,structure,matricule,nom,prenom,nom_arabe,prenom_arabe,promotion,
                 wilaya_residence,ville_naissance,wilaya_naissance,date_naissance,lieu_naissance,enseignant_superviseur,programme_stage,
                 entreprise,sujet_stage,type_demande,statut,signed_upload_date,chef_avis,chef_avis_date,annulee,date_annulation,motif_annulation,participants_json FROM demandes
@@ -2923,7 +3058,7 @@ elif page == "Administration":
 
         # Liste administrative distincte des demandeurs de visite en entreprise.
         st.markdown("### 📋 Liste des demandeurs de visite en entreprise (Excel)")
-        with sqlite3.connect(DB_FILE) as con_vis_admin:
+        with db_connect() as con_vis_admin:
             visites_admin_df = visites_export_df(con_vis_admin, departement_admin)
         st.metric("Nombre de demandes de visite en entreprise", int(len(visites_admin_df)))
         if visites_admin_df.empty:
@@ -2941,7 +3076,7 @@ elif page == "Administration":
         # Tableau de bord des avis favorables. Le masquage de l'historique ne
         # supprime jamais les décisions de la base : elles continuent à bloquer
         # automatiquement une nouvelle demande pour les matricules concernés.
-        with sqlite3.connect(DB_FILE) as con:
+        with db_connect() as con:
             ensure_all_dossiers(con)
             con.commit()
             # Un avis favorable est porté par un ÉTUDIANT (dossier individuel), pas par la demande entière.
@@ -2970,7 +3105,7 @@ elif page == "Administration":
 
         # Liste complète des demandeurs par situation (Excel)
         st.markdown("### 📋 Liste des demandeurs de stage rémunéré et non rémunéré par situation (Excel)")
-        with sqlite3.connect(DB_FILE) as con_s:
+        with db_connect() as con_s:
             situ_df = demandeurs_situation_df(con_s, departement_admin)
         if situ_df.empty:
             st.info("Aucune demande enregistrée.")
@@ -3014,7 +3149,7 @@ elif page == "Administration":
             )
             if st.button("🔓 Autoriser un nouveau dépôt (une seule fois)", key="grant_new_stage_button"):
                 key_grant = normalize_matricule(selected_grant_matricule)
-                with sqlite3.connect(DB_FILE) as con:
+                with db_connect() as con:
                     con.execute("""INSERT INTO autorisations_nouveau_stage
                         (matricule_key, matricule, autorise_le, motif) VALUES (?, ?, ?, ?)
                         ON CONFLICT(matricule_key) DO UPDATE SET
@@ -3028,7 +3163,7 @@ elif page == "Administration":
         else:
             st.info("Aucun bénéficiaire disponible pour une autorisation de redépôt.")
 
-        with sqlite3.connect(DB_FILE) as con:
+        with db_connect() as con:
             active_permissions = pd.read_sql_query(
                 "SELECT matricule, autorise_le, motif FROM autorisations_nouveau_stage ORDER BY autorise_le DESC", con
             )
@@ -3066,7 +3201,7 @@ elif page == "Administration":
             disabled=not (confirm_purge and purge_phrase.strip() == "EFFACER TOUT"),
             key="purge_all_platform_history"
         ):
-            with sqlite3.connect(DB_FILE) as con:
+            with db_connect() as con:
                 con.execute("DELETE FROM demandes")
                 con.execute("DELETE FROM autorisations_nouveau_stage")
                 con.execute("DELETE FROM dossiers_etudiants")
@@ -3077,7 +3212,7 @@ elif page == "Administration":
             st.success("Nettoyage terminé : toutes les demandes et tous les historiques de la base ont été supprimés.")
             st.rerun()
 
-        with sqlite3.connect(DB_FILE) as con_evt_admin:
+        with db_connect() as con_evt_admin:
             admin_events = pd.read_sql_query("""SELECT e.demande_id AS reference_interne, e.matricule, e.nom, e.prenom,
                 e.evenement, e.date_evenement, e.auteur, e.avis_associe, e.details
                 FROM historique_evenements e JOIN demandes r ON r.id=e.demande_id
@@ -3140,7 +3275,7 @@ elif page == "Administration":
                 pd.DataFrame(participant_rows).to_excel(writer, index=False, sheet_name="Participants")
             st.download_button("📊 Télécharger toutes les demandes en Excel", data=xlsx_buffer.getvalue(),
                 file_name=f"Demandes_stages_{'TLC' if departement_admin == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            with sqlite3.connect(DB_FILE) as con_x:
+            with db_connect() as con_x:
                 all_df = dossiers_export_df(con_x, "COALESCE(r.departement, ?) = ?", (DEPARTEMENT_ELT, departement_admin))
             if not all_df.empty:
                 st.download_button("📊 Excel — demandes par étudiant et leur avis", df_to_excel_bytes(all_df),
@@ -3153,7 +3288,7 @@ elif page == "Administration":
             else:
                 selected=st.selectbox("Référence de demande de stage",options=stage_data["id"].tolist(),
                                       format_func=lambda x:reference_demande(x, data.loc[data.id==x, "type_demande"].iloc[0]))
-                with sqlite3.connect(DB_FILE) as con:
+                with db_connect() as con:
                     row=con.execute("SELECT signed_pdf,statut FROM demandes WHERE id=?",(selected,)).fetchone()
                 if row and row[0]:
                     st.success(f"Statut : {row[1]}")
@@ -3175,11 +3310,11 @@ elif page == "Chef de département":
         departement_chef = st.selectbox("Département à traiter", DEPARTEMENTS_FGE, key="chef_department_filter")
         render_stage_dashboard(students, DB_FILE, "chef", departement=departement_chef)
         st.divider()
-        with sqlite3.connect(DB_FILE) as con:
+        with db_connect() as con:
             ensure_all_dossiers(con)
             con.commit()
             chef_data = pd.read_sql_query("SELECT id, date_soumission, matricule, nom, prenom, entreprise, sujet_stage, statut, type_demande FROM demandes WHERE type_demande IN ('Stage rémunéré','Stage non rémunéré') AND COALESCE(departement, ?) = ? ORDER BY id DESC", con, params=(DEPARTEMENT_ELT, departement_chef))
-        with sqlite3.connect(DB_FILE) as con_hist_chef:
+        with db_connect() as con_hist_chef:
             chef_history = pd.read_sql_query("""SELECT id AS reference_interne, date_soumission AS date_demande,
                 departement, filiere, specialite, structure, matricule, nom, prenom, nom_arabe, prenom_arabe, promotion, groupe, sous_groupe,
                 telephone, email, wilaya_residence, date_naissance, lieu_naissance, ville_naissance, wilaya_naissance,
@@ -3197,7 +3332,7 @@ elif page == "Chef de département":
         st.dataframe(chef_history, use_container_width=True, hide_index=True)
         st.download_button("📊 Télécharger l'historique complet (Excel)", df_to_excel_bytes(chef_history, "Historique complet"),
             f"Historique_complet_demandeurs_{'TLC' if departement_chef == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="chef_history_all")
-        with sqlite3.connect(DB_FILE) as con_evt:
+        with db_connect() as con_evt:
             chef_events = pd.read_sql_query("""SELECT e.demande_id AS reference_interne, e.matricule, e.nom, e.prenom,
                 e.evenement, e.date_evenement, e.auteur, e.avis_associe, e.details FROM historique_evenements e
                 JOIN demandes r ON r.id=e.demande_id WHERE COALESCE(r.departement, ?) = ?
@@ -3208,14 +3343,14 @@ elif page == "Chef de département":
         if chef_data.empty:
             st.info("Aucune demande de stage.")
         else:
-            with sqlite3.connect(DB_FILE) as con_x:
+            with db_connect() as con_x:
                 chef_df = dossiers_export_df(con_x, "COALESCE(r.departement, ?) = ?", (DEPARTEMENT_ELT, departement_chef))
             if not chef_df.empty:
                 st.download_button("📊 Excel — demandes par étudiant et leur avis", df_to_excel_bytes(chef_df),
                                    f"Demandes_et_avis_{'TLC' if departement_chef == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="chef_excel")
             ids = chef_data["id"].tolist()
             selected_chef = st.selectbox("Demande à traiter", ids, format_func=lambda x: f"{reference_demande(x, chef_data.loc[chef_data.id==x, 'type_demande'].iloc[0])} — " + str(chef_data.loc[chef_data.id==x, "nom"].iloc[0]) + " " + str(chef_data.loc[chef_data.id==x, "prenom"].iloc[0]))
-            with sqlite3.connect(DB_FILE) as con:
+            with db_connect() as con:
                 con.row_factory = sqlite3.Row
                 rec = con.execute("SELECT * FROM demandes WHERE id=?", (selected_chef,)).fetchone()
                 rec = dict(rec) if rec else {}
@@ -3240,7 +3375,7 @@ elif page == "Chef de département":
                 # Le Chef peut autoriser explicitement une édition, même après un avis favorable.
                 edit_reason = st.text_input("Motif de l'autorisation de modification (facultatif)", key=f"chef_edit_reason_{selected_chef}")
                 if st.button("✏️ Autoriser l'étudiant à modifier cette demande", key=f"chef_allow_edit_{selected_chef}", disabled=annulee_chef):
-                    with sqlite3.connect(DB_FILE) as con_edit:
+                    with db_connect() as con_edit:
                         con_edit.execute("INSERT INTO autorisations_modification (demande_id,matricule_key,autorise_le,autorise_par,motif) VALUES (?,?,?,?,?) ON CONFLICT(demande_id) DO UPDATE SET matricule_key=excluded.matricule_key,autorise_le=excluded.autorise_le,autorise_par=excluded.autorise_par,motif=excluded.motif",
                             (selected_chef, normalize_matricule(rec.get("matricule", "")), datetime.now().isoformat(timespec="seconds"), "Chef de département", edit_reason.strip()))
                         con_edit.execute("INSERT INTO historique_evenements (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -3256,7 +3391,7 @@ elif page == "Chef de département":
                     date_decision_chef = datetime.now().isoformat(timespec="seconds")
                     statut_chef = ("Avis favorable du Chef de département — en attente du Vice-doyen" if stage_chef_fav
                                    else "Avis défavorable du Chef de département")
-                    with sqlite3.connect(DB_FILE) as con_dec:
+                    with db_connect() as con_dec:
                         con_dec.execute("UPDATE demandes SET chef_avis=?, chef_avis_date=?, chef_observation=?, statut=? WHERE id=?",
                                         (decision_chef, date_decision_chef, observation_stage_chef.strip(), statut_chef, selected_chef))
                         con_dec.execute("INSERT INTO historique_evenements (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -3280,7 +3415,7 @@ elif page == "Chef de département":
                     student = enrich_student_from_official_source(student)
                     payload = build_three_stage_documents(rec, student, nb_students)
                     stamp = datetime.now().isoformat(timespec="minutes")
-                    with sqlite3.connect(DB_FILE) as con_g:
+                    with db_connect() as con_g:
                         con_g.execute("UPDATE dossiers_etudiants SET documents_docx=?, documents_date=? WHERE id=?",
                                       (sqlite3.Binary(payload), stamp, dos["id"]))
                         refresh_request_status(con_g, selected_chef)
@@ -3342,7 +3477,7 @@ elif page == "Chef de département":
                 st.warning("Le formulaire signé par l'étudiant n'est pas encore disponible.")
         st.divider()
         st.markdown("### 🏢 Demandes de visite en entreprise — décision du Chef de département uniquement")
-        with sqlite3.connect(DB_FILE) as con:
+        with db_connect() as con:
             visit_df = pd.read_sql_query("""SELECT id,date_soumission,matricule,nom,prenom,promotion,
                 niveau,diplome_prepare,specialite,date_naissance,lieu_naissance,telephone,email,
                 entreprise,wilaya_entreprise,date_debut,date_fin,statut,chef_avis,chef_avis_date,
@@ -3373,7 +3508,7 @@ elif page == "Chef de département":
                 ),
                 key="chef_selected_visit"
             )
-            with sqlite3.connect(DB_FILE) as con:
+            with db_connect() as con:
                 con.row_factory = sqlite3.Row
                 selected_visit_row = con.execute("SELECT * FROM demandes WHERE id=? AND type_demande='Visite en entreprise'",
                                                   (selected_visit,)).fetchone()
@@ -3401,7 +3536,7 @@ elif page == "Chef de département":
                     key=f"chef_visit_comment_{selected_visit}")
                 visit_edit_reason = st.text_input("Motif d'autorisation de modification (visite)", key=f"chef_visit_edit_reason_{selected_visit}")
                 if st.button("✏️ Autoriser la modification de cette visite", key=f"chef_visit_allow_edit_{selected_visit}", disabled=visite_annulee):
-                    with sqlite3.connect(DB_FILE) as con_edit_visit:
+                    with db_connect() as con_edit_visit:
                         con_edit_visit.execute("INSERT INTO autorisations_modification (demande_id,matricule_key,autorise_le,autorise_par,motif) VALUES (?,?,?,?,?) ON CONFLICT(demande_id) DO UPDATE SET matricule_key=excluded.matricule_key,autorise_le=excluded.autorise_le,autorise_par=excluded.autorise_par,motif=excluded.motif",
                             (selected_visit, normalize_matricule(selected_visit_row.get("matricule", "")), datetime.now().isoformat(timespec="seconds"), "Chef de département", visit_edit_reason.strip()))
                         con_edit_visit.execute("INSERT INTO historique_evenements (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -3416,7 +3551,7 @@ elif page == "Chef de département":
                     key=f"chef_visit_def_{selected_visit}", disabled=visite_annulee, use_container_width=True)
                 if chef_fav or chef_def:
                     new_chef_avis = AVIS_CHEF_FAV if chef_fav else AVIS_CHEF_DEF
-                    with sqlite3.connect(DB_FILE) as con:
+                    with db_connect() as con:
                         visit_decision_date = datetime.now().isoformat(timespec="seconds")
                         con.execute("""UPDATE demandes SET chef_avis=?, chef_avis_date=?, chef_observation=?, statut=?
                             WHERE id=? AND type_demande='Visite en entreprise'""",
@@ -3445,7 +3580,7 @@ elif page == "Vice-doyen":
         departement_vd = st.selectbox("Département à consulter", DEPARTEMENTS_FGE, key="vd_department_filter")
         render_stage_dashboard(students, DB_FILE, "vice_dean", departement=departement_vd)
         st.divider()
-        with sqlite3.connect(DB_FILE) as con:
+        with db_connect() as con:
             ensure_all_dossiers(con)
             con.commit()
             # Un enregistrement PAR ÉTUDIANT : chacun reçoit son propre avis.
@@ -3460,12 +3595,12 @@ elif page == "Vice-doyen":
         flash_vd = st.session_state.pop("vd_flash", None)
         if flash_vd:
             st.success(flash_vd)
-        with sqlite3.connect(DB_FILE) as con_x:
+        with db_connect() as con_x:
             vd_df = dossiers_export_df(con_x, "d.documents_docx IS NOT NULL AND COALESCE(r.departement, ?) = ?", (DEPARTEMENT_ELT, departement_vd))
         if not vd_df.empty:
             st.download_button("📊 Excel — dossiers par étudiant et leur avis", df_to_excel_bytes(vd_df),
                                "Dossiers_et_avis_FGE_2026-2027.xlsx", XLSX_MIME, key="vd_excel")
-        with sqlite3.connect(DB_FILE) as con_hist_vd:
+        with db_connect() as con_hist_vd:
             vd_history = pd.read_sql_query("""SELECT id AS reference_interne, date_soumission AS date_demande,
                 departement, filiere, specialite, structure, matricule, nom, prenom, nom_arabe, prenom_arabe, promotion, groupe, sous_groupe,
                 telephone, email, wilaya_residence, date_naissance, lieu_naissance, ville_naissance, wilaya_naissance,
@@ -3483,7 +3618,7 @@ elif page == "Vice-doyen":
         st.dataframe(vd_history, use_container_width=True, hide_index=True)
         st.download_button("📊 Télécharger l'historique complet (Excel)", df_to_excel_bytes(vd_history, "Historique complet"),
             f"Historique_complet_demandeurs_{'TLC' if departement_vd == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="vd_history_all")
-        with sqlite3.connect(DB_FILE) as con_evt_vd:
+        with db_connect() as con_evt_vd:
             vd_events = pd.read_sql_query("""SELECT e.demande_id AS reference_interne, e.matricule, e.nom, e.prenom,
                 e.evenement, e.date_evenement, e.auteur, e.avis_associe, e.details FROM historique_evenements e
                 JOIN demandes r ON r.id=e.demande_id WHERE COALESCE(r.departement, ?) = ?
@@ -3509,7 +3644,7 @@ elif page == "Vice-doyen":
                     f"{reference_demande(int(r_vd['demande_id']), r_vd['type_demande'])} — {r_vd['nom']} {r_vd['prenom']} ({r_vd['matricule']}) — {etat}")
             selected_vd = st.selectbox("Étudiant / dossier à examiner", list(labels_vd.keys()),
                                        format_func=lambda x: labels_vd.get(x, str(x)))
-            with sqlite3.connect(DB_FILE) as con:
+            with db_connect() as con:
                 row_vd = con.execute("""SELECT d.documents_docx, d.vice_dean_avis, d.vice_dean_comment, d.demande_id,
                     d.matricule, d.nom, d.prenom, r.type_demande, r.annulee FROM dossiers_etudiants d
                     JOIN demandes r ON r.id=d.demande_id WHERE d.id=?""", (selected_vd,)).fetchone()
@@ -3542,7 +3677,7 @@ elif page == "Vice-doyen":
                         st.error("Veuillez indiquer le motif de l'avis défavorable dans l'observation.")
                     elif click_fav or click_def:
                         nouvel_avis = AVIS_FAV if click_fav else AVIS_DEF
-                        with sqlite3.connect(DB_FILE) as con:
+                        with db_connect() as con:
                             # Seul CET étudiant est concerné : les autres dossiers de la demande restent inchangés.
                             vd_decision_stamp = datetime.now().isoformat(timespec="seconds")
                             con.execute("""UPDATE dossiers_etudiants SET vice_dean_avis=?, vice_dean_date=?, vice_dean_comment=?
