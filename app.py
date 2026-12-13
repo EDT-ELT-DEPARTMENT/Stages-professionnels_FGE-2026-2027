@@ -2,7 +2,7 @@
 """Plateforme des stages professionnels et visites en entreprise — FGE 2026-2027."""
 from pathlib import Path
 from datetime import date, datetime, timedelta
-import os, re, sqlite3, json, io, shutil
+import os, re, sqlite3, json, io, shutil, unicodedata
 import html
 import base64, zlib, tempfile
 from docx import Document
@@ -852,8 +852,7 @@ def fix_attestation_inscription(doc, promotion, student=None):
             paragraph.text = new_text
 
 def supprimer_paragraphe_retribution_maitres(doc):
-    """Article 6 (Conditions diverses) : supprime le sous-titre
-    « -Rémunération des maîtres de stage » et le paragraphe
+    """Article 6 (Conditions diverses) : supprime le paragraphe
     « Les maîtres de stage perçoivent une rétribution servie par l'établissement de
     l'enseignement supérieur conformément à la réglementation en vigueur. »
     Parcourt tout le corps du document (y compris tableaux et zones de texte)."""
@@ -864,6 +863,39 @@ def supprimer_paragraphe_retribution_maitres(doc):
     for p in doc.element.body.iter(qn("w:p")):
         texte = _norm("".join(t.text or "" for t in p.iter(qn("w:t"))))
         if "perçoivent une rétribution" in texte and "maîtres de stage" in texte:
+            cibles.append(p)
+    for p in cibles:
+        parent = p.getparent()
+        if parent is None:
+            continue
+        # Une cellule de tableau ou une zone de texte doit conserver au moins un paragraphe.
+        if parent.tag in (qn("w:tc"), qn("w:txbxContent")) and len(parent.findall(qn("w:p"))) == 1:
+            for t in p.iter(qn("w:t")):
+                t.text = ""
+        else:
+            parent.remove(p)
+    return len(cibles)
+
+
+def supprimer_sous_titre_remuneration_maitres(doc):
+    """Article 6 (Conditions diverses) : supprime le sous-titre
+    « Rémunération des maîtres de stage » (seul sur son paragraphe, avec ou sans numérotation,
+    ponctuation ou mise en forme). Parcourt tout le corps du document, y compris les tableaux
+    et les zones de texte. Retourne le nombre de paragraphes supprimés."""
+    def _cle(t):
+        t = unicodedata.normalize("NFKD", (t or "").replace("\u2019", "'").replace("\xa0", " "))
+        t = "".join(c for c in t if not unicodedata.combining(c)).lower()
+        return re.sub(r"\s+", " ", t).strip()
+    motif = re.compile(r"^(?:[a-z]\s*[\).]|[\W\d_])*remuneration des maitres de stage[\W_]*$")
+    cibles = []
+    for p in doc.element.body.iter(qn("w:p")):
+        morceaux = []
+        for node in p.iter():
+            if node.tag == qn("w:t"):
+                morceaux.append(node.text or "")
+            elif node.tag == qn("w:tab"):
+                morceaux.append(" ")
+        if motif.match(_cle("".join(morceaux))):
             cibles.append(p)
     for p in cibles:
         parent = p.getparent()
@@ -960,6 +992,7 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
     fix_stage_passage(doc, full_name, promotion, student=s)
     fix_attestation_inscription(doc, promotion, student=s)
     supprimer_paragraphe_retribution_maitres(doc)
+    supprimer_sous_titre_remuneration_maitres(doc)
 
     # Identifier explicitement la nature du stage dans le dossier documentaire
     # généré par le Chef de département (un fichier regroupant les formulaires).
@@ -2173,6 +2206,54 @@ def migrer_archive_retrait_remunere():
             con.commit()
     return bilan
 
+NOM_MIGRATION_RETRAIT_SOUS_TITRE = "retrait_sous_titre_remuneration_maitres_article6_v1"
+
+def migrer_archive_retrait_sous_titre_remuneration():
+    """Applique UNE SEULE FOIS aux trois documents de stage (DOCX) déjà enregistrés la suppression
+    du sous-titre « Rémunération des maîtres de stage » de l'article 6. Toutes les autres
+    informations restent intactes. Le document signé téléversé par l'étudiant (scan) n'est jamais
+    modifié. Une sauvegarde de la base est faite avant toute modification."""
+    if not DB_FILE.exists():
+        return None
+    bilan = {"docx_corriges": 0, "erreurs": []}
+    with sqlite3.connect(DB_FILE, timeout=60) as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS migrations_appliquees (
+            nom TEXT PRIMARY KEY, date_application TEXT, details TEXT)""")
+        con.commit()
+        if con.execute("SELECT 1 FROM migrations_appliquees WHERE nom=?", (NOM_MIGRATION_RETRAIT_SOUS_TITRE,)).fetchone():
+            return None
+        sauvegarde = DB_FILE.with_name(DB_FILE.name + ".sauvegarde_avant_retrait_sous_titre_remuneration")
+        if not sauvegarde.exists():
+            shutil.copyfile(DB_FILE, sauvegarde)
+        con.execute("BEGIN IMMEDIATE")
+        if con.execute("SELECT 1 FROM migrations_appliquees WHERE nom=?", (NOM_MIGRATION_RETRAIT_SOUS_TITRE,)).fetchone():
+            con.rollback()
+            return None
+        for table in ("dossiers_etudiants", "demandes"):
+            try:
+                lignes = con.execute(f"SELECT id, documents_docx FROM {table} WHERE documents_docx IS NOT NULL").fetchall()
+            except Exception as exc:
+                bilan["erreurs"].append(f"Table {table} : {exc}")
+                continue
+            for rid, blob in lignes:
+                try:
+                    d = Document(io.BytesIO(bytes(blob)))
+                    if supprimer_sous_titre_remuneration_maitres(d):
+                        out = io.BytesIO()
+                        d.save(out)
+                        con.execute(f"UPDATE {table} SET documents_docx=? WHERE id=?", (sqlite3.Binary(out.getvalue()), rid))
+                        bilan["docx_corriges"] += 1
+                except Exception as exc:
+                    bilan["erreurs"].append(f"DOCX {table} {rid} : {exc}")
+        if bilan["erreurs"]:
+            con.commit()  # les corrections réussies sont conservées ; la migration sera retentée au prochain démarrage
+        else:
+            con.execute("INSERT INTO migrations_appliquees (nom, date_application, details) VALUES (?,?,?)",
+                        (NOM_MIGRATION_RETRAIT_SOUS_TITRE, datetime.now().isoformat(timespec="seconds"),
+                         json.dumps(bilan, ensure_ascii=False)))
+            con.commit()
+    return bilan
+
 init_db()
 if not SOURCE_FILE.exists():
     st.error(f"Fichier source introuvable : {SOURCE_FILE.name}. Placez-le à côté de app.py.")
@@ -2199,6 +2280,15 @@ try:
                  f"{_bilan_archive['docx_corriges']} dossier(s) de documents corrigés.")
 except Exception as _exc_archive:
     st.warning(f"Mise à jour de l'archive non appliquée (elle sera retentée) : {_exc_archive}")
+
+# Mise à jour unique de l'archive (article 6 sans le sous-titre « Rémunération des maîtres de stage »).
+try:
+    _bilan_sous_titre = migrer_archive_retrait_sous_titre_remuneration()
+    if _bilan_sous_titre and _bilan_sous_titre["docx_corriges"]:
+        st.toast(f"Archive mise à jour : {_bilan_sous_titre['docx_corriges']} dossier(s) de documents corrigé(s) "
+                 "(sous-titre « Rémunération des maîtres de stage » retiré de l'article 6).")
+except Exception as _exc_sous_titre:
+    st.warning(f"Mise à jour de l'archive (sous-titre article 6) non appliquée (elle sera retentée) : {_exc_sous_titre}")
 
 with st.sidebar:
     st.header("Navigation")
