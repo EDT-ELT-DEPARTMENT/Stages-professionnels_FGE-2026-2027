@@ -2,7 +2,7 @@
 """Plateforme des stages professionnels et visites en entreprise — FGE 2026-2027."""
 from pathlib import Path
 from datetime import date, datetime, timedelta
-import os, re, sqlite3, json, io
+import os, re, sqlite3, json, io, shutil
 import html
 import base64, zlib, tempfile
 from docx import Document
@@ -874,6 +874,7 @@ def supprimer_paragraphe_retribution_maitres(doc):
                 t.text = ""
         else:
             parent.remove(p)
+    return len(cibles)
 
 
 def build_three_stage_documents(request_data, student, nb_participants=1):
@@ -2087,6 +2088,90 @@ def build_request_pdf(request_data, participants):
     doc.build(story)
     return buffer.getvalue()
 
+NOM_MIGRATION_RETRAIT_REMUNERE = "retrait_mot_remunere_titre_et_paragraphe_retribution_article6_v1"
+
+def _texte_pdf_normalise(pdf_bytes):
+    """Texte d'un PDF (espaces normalisés), ou None si la lecture est impossible."""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(bytes(pdf_bytes)))
+        return re.sub(r"\s+", " ", " ".join((p.extract_text() or "") for p in reader.pages)).strip()
+    except Exception:
+        return None
+
+def migrer_archive_retrait_remunere():
+    """Applique UNE SEULE FOIS aux demandes déjà déposées les deux modifications demandées :
+      1) formulaire de demande (PDF) : le mot « RÉMUNÉRÉ » disparaît du titre ;
+      2) trois documents de stage (DOCX) : le paragraphe « Les maîtres de stage perçoivent une
+         rétribution… » de l'article 6 est supprimé.
+    Toutes les autres informations restent intactes : le PDF est régénéré à partir des données
+    enregistrées (puis comparé à l'ancien, titre excepté) et les DOCX sont corrigés sur place.
+    Le document signé téléversé par l'étudiant (scan) n'est jamais modifié.
+    Une sauvegarde de la base est faite avant toute modification."""
+    if not DB_FILE.exists():
+        return None
+    bilan = {"pdf_regeneres": 0, "pdf_ignores": [], "docx_corriges": 0, "erreurs": []}
+    with sqlite3.connect(DB_FILE, timeout=60) as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS migrations_appliquees (
+            nom TEXT PRIMARY KEY, date_application TEXT, details TEXT)""")
+        con.commit()
+        if con.execute("SELECT 1 FROM migrations_appliquees WHERE nom=?", (NOM_MIGRATION_RETRAIT_REMUNERE,)).fetchone():
+            return None
+        sauvegarde = DB_FILE.with_name(DB_FILE.name + ".sauvegarde_avant_retrait_remunere")
+        if not sauvegarde.exists():
+            shutil.copyfile(DB_FILE, sauvegarde)
+        con.execute("BEGIN IMMEDIATE")
+        if con.execute("SELECT 1 FROM migrations_appliquees WHERE nom=?", (NOM_MIGRATION_RETRAIT_REMUNERE,)).fetchone():
+            con.rollback()
+            return None
+        # 1) Formulaires de demande (PDF) archivés — hors visites et hors stages non rémunérés (titre inchangé).
+        rows = con.execute("""SELECT id, departement, entreprise, secteur, adresse_entreprise, wilaya_entreprise,
+                telephone_entreprise, email_entreprise, responsable, fonction_responsable, sujet_stage, domaine_stage,
+                enseignant_superviseur, programme_stage, date_debut, date_fin, observations, type_demande, ccp_number,
+                adresse_domicile, participants_json, formulaire_pdf
+            FROM demandes WHERE formulaire_pdf IS NOT NULL
+              AND COALESCE(type_demande, 'Stage rémunéré') NOT IN ('Stage non rémunéré', 'Visite en entreprise')""").fetchall()
+        for r in rows:
+            try:
+                participants = json.loads(r[20] or "[]")
+                req = {"departement": r[1] or DEPARTEMENT_ACTUEL, "entreprise": r[2] or "", "secteur": r[3] or "",
+                       "adresse": r[4] or "", "wilaya": r[5] or "", "tel_ent": r[6] or "", "email_ent": r[7] or "",
+                       "responsable": r[8] or "", "fonction": r[9] or "", "sujet": r[10] or "", "domaine": r[11] or "",
+                       "superviseur": r[12] or "", "programme": r[13] or "", "debut": r[14] or "", "fin": r[15] or "",
+                       "observations": r[16] or "", "type_demande": r[17] or "Stage rémunéré",
+                       "ccp_number": r[18] or "", "adresse_domicile": r[19] or ""}
+                nouveau = build_request_pdf(req, participants)
+                ancien_txt, nouveau_txt = _texte_pdf_normalise(r[21]), _texte_pdf_normalise(nouveau)
+                if ancien_txt is not None and nouveau_txt is not None:
+                    attendu = re.sub(r"\s+", " ", ancien_txt.replace("RÉMUNÉRÉ", "")).strip()
+                    if nouveau_txt != attendu:  # autre différence que le titre : on ne touche pas à ce PDF
+                        bilan["pdf_ignores"].append(r[0])
+                        continue
+                con.execute("UPDATE demandes SET formulaire_pdf=? WHERE id=?", (sqlite3.Binary(nouveau), r[0]))
+                bilan["pdf_regeneres"] += 1
+            except Exception as exc:
+                bilan["erreurs"].append(f"PDF demande {r[0]} : {exc}")
+        # 2) Trois documents de stage (DOCX) : dossiers individuels + colonne historique de `demandes`.
+        for table in ("dossiers_etudiants", "demandes"):
+            for rid, blob in con.execute(f"SELECT id, documents_docx FROM {table} WHERE documents_docx IS NOT NULL").fetchall():
+                try:
+                    d = Document(io.BytesIO(bytes(blob)))
+                    if supprimer_paragraphe_retribution_maitres(d):
+                        out = io.BytesIO()
+                        d.save(out)
+                        con.execute(f"UPDATE {table} SET documents_docx=? WHERE id=?", (sqlite3.Binary(out.getvalue()), rid))
+                        bilan["docx_corriges"] += 1
+                except Exception as exc:
+                    bilan["erreurs"].append(f"DOCX {table} {rid} : {exc}")
+        if bilan["erreurs"]:
+            con.commit()  # les corrections réussies sont conservées ; la migration sera retentée au prochain démarrage
+        else:
+            con.execute("INSERT INTO migrations_appliquees (nom, date_application, details) VALUES (?,?,?)",
+                        (NOM_MIGRATION_RETRAIT_REMUNERE, datetime.now().isoformat(timespec="seconds"),
+                         json.dumps(bilan, ensure_ascii=False)))
+            con.commit()
+    return bilan
+
 init_db()
 if not SOURCE_FILE.exists():
     st.error(f"Fichier source introuvable : {SOURCE_FILE.name}. Placez-le à côté de app.py.")
@@ -2104,6 +2189,15 @@ except Exception as exc:
 if not permanent_teachers:
     st.error("Aucun enseignant Permanent trouvé dans le fichier des enseignants.")
     st.stop()
+
+# Mise à jour unique de l'archive (titre sans « rémunéré » + article 6 sans le paragraphe de rétribution).
+try:
+    _bilan_archive = migrer_archive_retrait_remunere()
+    if _bilan_archive and (_bilan_archive["pdf_regeneres"] or _bilan_archive["docx_corriges"]):
+        st.toast(f"Archive mise à jour : {_bilan_archive['pdf_regeneres']} formulaire(s) de demande et "
+                 f"{_bilan_archive['docx_corriges']} dossier(s) de documents corrigés.")
+except Exception as _exc_archive:
+    st.warning(f"Mise à jour de l'archive non appliquée (elle sera retentée) : {_exc_archive}")
 
 with st.sidebar:
     st.header("Navigation")
