@@ -851,6 +851,31 @@ def fix_attestation_inscription(doc, promotion, student=None):
         else:
             paragraph.text = new_text
 
+def supprimer_paragraphe_retribution_maitres(doc):
+    """Article 6 (Conditions diverses) : supprime le paragraphe
+    « Les maîtres de stage perçoivent une rétribution servie par l'établissement de
+    l'enseignement supérieur conformément à la réglementation en vigueur. »
+    Parcourt tout le corps du document (y compris tableaux et zones de texte)."""
+    def _norm(t):
+        t = (t or "").replace("\u2019", "'").replace("\xa0", " ").lower()
+        return re.sub(r"\s+", " ", t).strip()
+    cibles = []
+    for p in doc.element.body.iter(qn("w:p")):
+        texte = _norm("".join(t.text or "" for t in p.iter(qn("w:t"))))
+        if "perçoivent une rétribution" in texte and "maîtres de stage" in texte:
+            cibles.append(p)
+    for p in cibles:
+        parent = p.getparent()
+        if parent is None:
+            continue
+        # Une cellule de tableau ou une zone de texte doit conserver au moins un paragraphe.
+        if parent.tag in (qn("w:tc"), qn("w:txbxContent")) and len(parent.findall(qn("w:p"))) == 1:
+            for t in p.iter(qn("w:t")):
+                t.text = ""
+        else:
+            parent.remove(p)
+
+
 def build_three_stage_documents(request_data, student, nb_participants=1):
     """Remplit le modèle institutionnel (assiduité + convention + attestation) pour UN SEUL étudiant.
 
@@ -932,6 +957,7 @@ def build_three_stage_documents(request_data, student, nb_participants=1):
     walk_paragraphs(doc)
     fix_stage_passage(doc, full_name, promotion, student=s)
     fix_attestation_inscription(doc, promotion, student=s)
+    supprimer_paragraphe_retribution_maitres(doc)
 
     # Identifier explicitement la nature du stage dans le dossier documentaire
     # généré par le Chef de département (un fichier regroupant les formulaires).
@@ -1928,7 +1954,7 @@ def build_request_pdf(request_data, participants):
     type_demande = str(request_data.get("type_demande", "Stage rémunéré") or "Stage rémunéré").strip()
     titre_demande = ("DEMANDE DE STAGE PROFESSIONNEL NON RÉMUNÉRÉ"
                      if type_demande == "Stage non rémunéré"
-                     else "DEMANDE DE STAGE PROFESSIONNEL RÉMUNÉRÉ")
+                     else "DEMANDE DE STAGE PROFESSIONNEL")  # le mot « RÉMUNÉRÉ » est volontairement absent du rendu
     story = [
         header_table, Spacer(1, 8),
         para(titre_demande, "CenterTitleFGE"),
