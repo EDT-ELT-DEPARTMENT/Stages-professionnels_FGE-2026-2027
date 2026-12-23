@@ -2114,23 +2114,22 @@ def choisir_dates_stage(departement, type_demande, matricule, demande):
         ancienne_fin = date.fromisoformat(str(demande.get("date_fin")))
     except (AttributeError, ValueError):
         ancien_debut = ancienne_fin = None
-    debuts = {j for d1, d2, _ in periodes for j in jours_dans(max(d1, date.today()), d2)}
-    # Une date déjà enregistrée reste proposée, même passée, tant que sa période est ouverte.
-    if ancien_debut and any(d1 <= ancien_debut <= d2 for d1, d2, _ in periodes):
-        debuts.add(ancien_debut)
+    # Toute la période définie par le Chef est accessible, y compris les jours déjà passés.
+    debuts = {j for d1, d2, _ in periodes for j in jours_dans(d1, d2)}
     if not debuts:
         st.error("⛔ Aucune période de stage n'est ouverte actuellement. Veuillez contacter le Chef de département.")
         return None, None
     st.markdown("**Périodes ouvertes par le Chef de département :** " + " ; ".join(
         f"{lib + ' : ' if lib else ''}du {d1.strftime('%d/%m/%Y')} au {d2.strftime('%d/%m/%Y')}"
-        for d1, d2, lib in periodes if d2 >= date.today()))
+        for d1, d2, lib in periodes))
     if ancien_debut and ancien_debut not in debuts:
         st.warning("Vos anciennes dates ne sont plus dans le calendrier ouvert : choisissez de nouvelles dates.")
     debuts = sorted(debuts)
     c1, c2 = st.columns(2)
     cle = f"{matricule}_{type_demande}"
     debut = c1.selectbox("Date prévue de début", debuts, format_func=jour_complet, key=f"debut_{cle}",
-                         index=debuts.index(ancien_debut) if ancien_debut in debuts else 0)
+                         index=debuts.index(ancien_debut) if ancien_debut in debuts
+                         else next((i for i, j in enumerate(debuts) if j >= date.today()), 0))
     limite = max(d2 for d1, d2, _ in periodes if d1 <= debut <= d2)
     remunere = type_demande == "Stage rémunéré"
     if remunere:
