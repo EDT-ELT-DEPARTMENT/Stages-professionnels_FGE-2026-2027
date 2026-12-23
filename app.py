@@ -1191,10 +1191,22 @@ def init_db():
         con.execute("""CREATE TABLE IF NOT EXISTS jours_feries (
             jour TEXT PRIMARY KEY, libelle TEXT DEFAULT '', exclu INTEGER DEFAULT 1)""")
         con.executemany("INSERT OR IGNORE INTO jours_feries (jour, libelle) VALUES (?,?)", list(FERIES_ALGERIE.items()))
+        con.execute("""CREATE TABLE IF NOT EXISTS periodes_stage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, departement TEXT NOT NULL, date_debut TEXT NOT NULL,
+            date_fin TEXT NOT NULL, libelle TEXT DEFAULT '', ouverte INTEGER DEFAULT 1)""")
         con.execute("""CREATE TABLE IF NOT EXISTS paiements (
             cle TEXT PRIMARY KEY, zone TEXT, jours_exclus INTEGER DEFAULT 0, observation TEXT DEFAULT '',
             modifie_le TEXT)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS etat_valide (
+            demande_id INTEGER NOT NULL, matricule_key TEXT NOT NULL, nom TEXT, prenom TEXT, promotion TEXT,
+            date_debut TEXT, date_fin TEXT, entreprise TEXT, wilaya TEXT, adresse TEXT, zone TEXT, ccp TEXT,
+            departement TEXT, valide_le TEXT, UNIQUE(demande_id, matricule_key))""")
         ensure_all_dossiers(con)
+        # Demandes déjà acceptées avant cette règle.
+        for (rid,) in con.execute("""SELECT id FROM demandes WHERE chef_avis=? AND COALESCE(annulee, 0)=0
+                AND COALESCE(type_demande, 'Stage rémunéré')='Stage rémunéré'
+                AND id NOT IN (SELECT demande_id FROM etat_valide)""", (AVIS_CHEF_FAV,)).fetchall():
+            copier_dans_etat_valide(con, rid)
         con.commit()
 
 # Rend le CCP et le chèque barré obligatoires pour chaque étudiant (mettre False pour les rendre facultatifs).
@@ -1823,17 +1835,37 @@ def _modele_etat_engagement():
     return None
 
 
-def lignes_etat_engagement(con, departement):
-    """Une ligne par étudiant et par stage rémunéré (hors demandes annulées ou avec avis défavorable)."""
-    cur = con.execute("""SELECT r.id, d.matricule_key, d.nom, d.prenom,
-            COALESCE(NULLIF(d.promotion, ''), r.promotion), r.date_debut, r.date_fin, r.entreprise,
-            r.wilaya_entreprise, r.adresse_entreprise, r.zone_indemnite, d.ccp_number
+def copier_dans_etat_valide(con, rid):
+    """Photographie la demande telle que le Chef de département l'a acceptée."""
+    con.execute("""INSERT OR REPLACE INTO etat_valide
+        SELECT r.id, d.matricule_key, d.nom, d.prenom, COALESCE(NULLIF(d.promotion, ''), r.promotion),
+               r.date_debut, r.date_fin, r.entreprise, r.wilaya_entreprise, r.adresse_entreprise,
+               r.zone_indemnite, d.ccp_number, r.departement, r.chef_avis_date
         FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
-        WHERE COALESCE(r.type_demande, 'Stage rémunéré') = 'Stage rémunéré'
-          AND COALESCE(r.annulee, 0) = 0
-          AND COALESCE(r.chef_avis, '') <> ? AND COALESCE(d.vice_dean_avis, '') <> ?
-          AND COALESCE(r.departement, ?) = ?
-        ORDER BY r.id DESC, d.id""", (AVIS_CHEF_DEF, AVIS_DEF, DEPARTEMENT_ELT, departement))
+        WHERE r.id = ? AND COALESCE(r.type_demande, 'Stage rémunéré') = 'Stage rémunéré'""", (rid,))
+
+
+def appliquer_decision_chef(con, rid, favorable):
+    """Met à jour le fichier comptable : avis favorable = nouvelles données, défavorable = retrait."""
+    requete = "SELECT matricule_key, date_debut, date_fin FROM etat_valide WHERE demande_id=? ORDER BY matricule_key"
+    avant = con.execute(requete, (rid,)).fetchall()
+    con.execute("DELETE FROM etat_valide WHERE demande_id=?", (rid,))
+    if favorable:
+        copier_dans_etat_valide(con, rid)
+    # Les jours exclus saisis par la comptabilité ne valent que pour les mêmes dates.
+    if not favorable or avant != con.execute(requete, (rid,)).fetchall():
+        con.execute("DELETE FROM paiements WHERE cle LIKE ?", (f"D{rid}:%",))
+
+
+def lignes_etat_engagement(con, departement):
+    """Une ligne par étudiant et par stage rémunéré accepté par le Chef de département."""
+    cur = con.execute("""SELECT v.demande_id, v.matricule_key, v.nom, v.prenom, v.promotion, v.date_debut,
+            v.date_fin, v.entreprise, v.wilaya, v.adresse, v.zone, v.ccp
+        FROM etat_valide v JOIN demandes r ON r.id = v.demande_id
+        LEFT JOIN dossiers_etudiants d ON d.demande_id = v.demande_id AND d.matricule_key = v.matricule_key
+        WHERE COALESCE(r.annulee, 0) = 0 AND COALESCE(d.vice_dean_avis, '') <> ?
+          AND COALESCE(v.departement, ?) = ?
+        ORDER BY v.demande_id DESC, d.id""", (AVIS_DEF, DEPARTEMENT_ELT, departement))
     lignes, periodes = [], {}
     for rid, mat, nom, prenom, promo, d1, d2, entreprise, wilaya, adresse, zone, ccp in cur.fetchall():
         try:
@@ -2049,11 +2081,121 @@ def render_etat_engagement(departement, prefix):
     if contenu is None:
         st.error("Fichier modèle « Etat_Engagement….xlsx » introuvable à côté de app.py.")
         return
-    st.caption("Mis à jour automatiquement avec les demandes de stage rémunéré et les saisies de la comptabilité. "
+    st.caption("Contient les demandes de stage rémunéré acceptées par le Chef de département. "
                "Une feuille par année universitaire.")
     st.download_button("📊 Télécharger l'état d'engagement (Excel)", contenu,
                        f"Etat_Engagement_Indemnite_Etudiants_{'TLC' if departement == DEPARTEMENT_TLC else 'ELT'}.xlsx",
                        XLSX_MIME, key=f"{prefix}_etat_engagement")
+
+
+def periodes_ouvertes(departement):
+    """Périodes de stage ouvertes par le Chef de département : [(début, fin, libellé)]."""
+    with db_connect() as con:
+        lignes = con.execute("""SELECT date_debut, date_fin, libelle FROM periodes_stage
+            WHERE departement=? AND ouverte=1 ORDER BY date_debut""", (departement,)).fetchall()
+    return [(date.fromisoformat(d1), date.fromisoformat(d2), lib or "") for d1, d2, lib in lignes]
+
+
+def jours_dans(debut, fin):
+    """Journées de stage possibles entre deux dates (hors vendredi, samedi et jours fériés)."""
+    tous = (debut + timedelta(days=i) for i in range((fin - debut).days + 1))
+    return [j for j in tous if est_jour_de_stage(j)]
+
+
+def jour_complet(jour):
+    return f"{JOURS_FR[jour.weekday()]} {jour.strftime('%d/%m/%Y')}"
+
+
+def choisir_dates_stage(departement, type_demande, matricule, demande):
+    """Dates proposées à l'étudiant, limitées au calendrier fixé par le Chef. Retourne (début, fin)."""
+    periodes = periodes_ouvertes(departement)
+    try:
+        ancien_debut = date.fromisoformat(str(demande.get("date_debut")))
+        ancienne_fin = date.fromisoformat(str(demande.get("date_fin")))
+    except (AttributeError, ValueError):
+        ancien_debut = ancienne_fin = None
+    debuts = {j for d1, d2, _ in periodes for j in jours_dans(max(d1, date.today()), d2)}
+    # Une date déjà enregistrée reste proposée, même passée, tant que sa période est ouverte.
+    if ancien_debut and any(d1 <= ancien_debut <= d2 for d1, d2, _ in periodes):
+        debuts.add(ancien_debut)
+    if not debuts:
+        st.error("⛔ Aucune période de stage n'est ouverte actuellement. Veuillez contacter le Chef de département.")
+        return None, None
+    st.markdown("**Périodes ouvertes par le Chef de département :** " + " ; ".join(
+        f"{lib + ' : ' if lib else ''}du {d1.strftime('%d/%m/%Y')} au {d2.strftime('%d/%m/%Y')}"
+        for d1, d2, lib in periodes if d2 >= date.today()))
+    if ancien_debut and ancien_debut not in debuts:
+        st.warning("Vos anciennes dates ne sont plus dans le calendrier ouvert : choisissez de nouvelles dates.")
+    debuts = sorted(debuts)
+    c1, c2 = st.columns(2)
+    cle = f"{matricule}_{type_demande}"
+    debut = c1.selectbox("Date prévue de début", debuts, format_func=jour_complet, key=f"debut_{cle}",
+                         index=debuts.index(ancien_debut) if ancien_debut in debuts else 0)
+    limite = max(d2 for d1, d2, _ in periodes if d1 <= debut <= d2)
+    remunere = type_demande == "Stage rémunéré"
+    if remunere:
+        limite = min(limite, date_fin_maximale(debut))
+    fins = jours_dans(debut, limite)
+    if not fins:
+        st.error("Aucune journée de stage possible à partir de cette date.")
+        return None, None
+    # Par défaut : la 15e journée, ou la fin de la période si elle arrive avant.
+    defaut = max([j for j in fins if j <= date_fin_maximale(debut)] or fins[:1])
+    if debut == ancien_debut and ancienne_fin in fins:
+        defaut = ancienne_fin
+    fin = c2.selectbox("Date prévue de fin", fins, index=fins.index(defaut), format_func=jour_complet,
+                       key=f"fin_{cle}_{debut.isoformat()}")
+    st.info(f"Nombre de jours de stage : **{jours_ouvrables(debut, fin)}** (vendredi, samedi et jours fériés exclus"
+            + (f", {JOURS_MAX_STAGE_REMUNERE} jours au maximum)." if remunere else ")."))
+    return debut, fin
+
+
+def render_calendrier_stages(departement):
+    """Le Chef de département fixe les périodes de stage accessibles aux étudiants."""
+    st.markdown("### 🗓️ Calendrier des stages ouvert aux étudiants")
+    message = st.session_state.pop("calendrier_ok", None)
+    if message:
+        st.success(message)
+    st.caption("Les étudiants ne peuvent choisir leurs dates que dans les périodes cochées « Ouverte ». "
+               "Ajoutez une ligne par période ; pour en supprimer une, sélectionnez la ligne puis supprimez-la.")
+    with db_connect() as con:
+        df = pd.read_sql_query("""SELECT libelle, date_debut, date_fin, ouverte FROM periodes_stage
+            WHERE departement=? ORDER BY date_debut""", con, params=(departement,))
+    for colonne in ("date_debut", "date_fin"):
+        df[colonne] = pd.to_datetime(df[colonne])
+    df["ouverte"] = df["ouverte"].astype(bool)
+    if not periodes_ouvertes(departement):
+        st.warning("Aucune période ouverte : les étudiants ne peuvent pas déposer de demande de stage.")
+    cle = "tlc" if departement == DEPARTEMENT_TLC else "elt"
+    with st.form(f"calendrier_{cle}"):
+        saisie = st.data_editor(df, num_rows="dynamic", hide_index=True, use_container_width=True,
+            column_config={"libelle": "Libellé (facultatif)",
+                           "date_debut": st.column_config.DateColumn("Du", format="DD/MM/YYYY", required=True),
+                           "date_fin": st.column_config.DateColumn("Au", format="DD/MM/YYYY", required=True),
+                           "ouverte": st.column_config.CheckboxColumn("Ouverte", default=True)},
+            key=f"calendrier_table_{cle}")
+        valider = st.form_submit_button("💾 Enregistrer le calendrier", type="primary")
+    if valider:
+        periodes, incorrecte = [], False
+        for _, x in saisie.iterrows():
+            if pd.isna(x["date_debut"]) or pd.isna(x["date_fin"]):
+                incorrecte = True
+                continue
+            d1, d2 = pd.to_datetime(x["date_debut"]).date(), pd.to_datetime(x["date_fin"]).date()
+            incorrecte = incorrecte or d2 < d1
+            libelle = "" if pd.isna(x["libelle"]) else str(x["libelle"]).strip()
+            ouverte = True if pd.isna(x["ouverte"]) else bool(x["ouverte"])
+            periodes.append((departement, d1.isoformat(), d2.isoformat(), libelle, int(ouverte)))
+        if incorrecte:
+            st.error("Chaque période doit avoir une date de début et une date de fin, dans cet ordre.")
+        else:
+            with db_connect() as con:
+                con.execute("DELETE FROM periodes_stage WHERE departement=?", (departement,))
+                con.executemany("""INSERT INTO periodes_stage (departement, date_debut, date_fin, libelle, ouverte)
+                    VALUES (?,?,?,?,?)""", periodes)
+                con.commit()
+            st.session_state["calendrier_ok"] = "Calendrier enregistré."
+            st.rerun()
 
 
 def render_jours_feries(prefix):
@@ -2919,7 +3061,8 @@ elif page == "Demande de stage":
                 # Demande en cours (document signé pas encore déposé) : l'étudiant doit pouvoir la terminer.
                 open_pending = con.execute(
                     "SELECT 1 FROM demandes WHERE matricule=? AND COALESCE(type_demande,'Stage rémunéré')='Stage rémunéré' "
-                    "AND signed_pdf IS NULL AND COALESCE(annulee, 0)=0 LIMIT 1", (matricule_key,)
+                    "AND COALESCE(annulee, 0)=0 AND COALESCE(date_fin, '9999') >= ? LIMIT 1",
+                    (matricule_key, f"{annee_universitaire(date.today())}-09-01")
                 ).fetchone() is not None
 
             if est_eligible_stage_remunere(main_student.get("departement"), main_student["promotion"]):
@@ -2985,13 +3128,15 @@ elif page == "Demande de stage":
     if main_student and not main_student.get("est_en_conge_academique") and selected_stage_type in TYPES_DEMANDE_STAGE:
         # Reprendre une demande inachevée OU une demande dont le Chef a autorisé la modification.
         with db_connect() as con:
+            nouveau_depot = selected_stage_type == "Stage rémunéré" and reapply_authorized
             row_pending = con.execute(
                 """SELECT r.* FROM demandes r
-                   LEFT JOIN autorisations_modification a ON a.demande_id=r.id
                    WHERE r.matricule=? AND r.type_demande=? AND COALESCE(r.annulee, 0)=0
-                     AND (r.signed_pdf IS NULL OR a.demande_id IS NOT NULL)
-                   ORDER BY CASE WHEN a.demande_id IS NOT NULL THEN 0 ELSE 1 END, r.id DESC LIMIT 1""",
-                (normalize_matricule(main_student["matricule"]), selected_stage_type)
+                     AND COALESCE(r.date_fin, '9999') >= ?
+                     AND (? = 0 OR COALESCE(r.chef_avis, '') <> ?)
+                   ORDER BY r.id DESC LIMIT 1""",
+                (normalize_matricule(main_student["matricule"]), selected_stage_type,
+                 f"{annee_universitaire(date.today())}-09-01", int(nouveau_depot), AVIS_CHEF_FAV)
             ).fetchone()
             if row_pending:
                 cols_pending = [d[1] for d in con.execute("PRAGMA table_info(demandes)")]
@@ -3005,12 +3150,15 @@ elif page == "Demande de stage":
                                         (pending_request["id"],)):
                     saved_dossiers[r_sd[0]] = {"ccp_number": r_sd[1] or "", "has_cheque": bool(r_sd[2])}
         if pending_request:
-            with db_connect() as con_auth:
-                edit_auth = con_auth.execute("SELECT autorise_le, motif FROM autorisations_modification WHERE demande_id=?", (pending_request['id'],)).fetchone()
-            if pending_request.get("signed_pdf") and edit_auth:
-                st.warning(f"✏️ Le Chef de département vous a autorisé à modifier cette demande le {edit_auth[0]}. Après modification, vous devrez générer et téléverser à nouveau le document signé.")
-            else:
-                st.info(f"Une demande existe déjà pour votre matricule (référence {reference_demande(pending_request['id'], selected_stage_type)}). Son document signé n'a pas encore été déposé. Vos informations sont reprises ci-dessous : vous pouvez les modifier et régénérer le formulaire.")
+            st.info(f"Votre demande {reference_demande(pending_request['id'], selected_stage_type)} est enregistrée. "
+                    "Vos informations sont reprises ci-dessous et vous pouvez les modifier à tout moment. "
+                    f"Statut actuel : {pending_request.get('statut') or '—'}.")
+            st.warning("Si vous enregistrez une modification, vous devrez faire signer et déposer le nouveau "
+                       "formulaire, puis le Chef de département donnera un nouvel avis.")
+            # Le formulaire à signer reste disponible après une reconnexion.
+            if not pending_request.get("signed_pdf") and pending_request.get("formulaire_pdf"):
+                st.session_state["active_request_id"] = int(pending_request["id"])
+                st.session_state["active_pdf"] = bytes(pending_request["formulaire_pdf"])
         with st.container(border=True):
             st.markdown("**Coordonnées du demandeur principal (issues du fichier source)**")
             st.write(f"**{main_student['nom']} {main_student['prenom']}** — {main_student['matricule']}")
@@ -3116,23 +3264,8 @@ elif page == "Demande de stage":
         } for p in participants]), use_container_width=True, hide_index=True)
 
         st.markdown('<div class="section">4. Informations sur l’entreprise et le stage</div>', unsafe_allow_html=True)
-        mk_dates = normalize_matricule(main_student["matricule"])
-        d1, d2 = st.columns(2)
-        try: default_debut = date.fromisoformat(str(pending_request.get("date_debut"))) if pending_request and pending_request.get("date_debut") else date.today()
-        except Exception: default_debut = date.today()
-        try: default_fin = date.fromisoformat(str(pending_request.get("date_fin"))) if pending_request and pending_request.get("date_fin") else None
-        except Exception: default_fin = None
-        debut = d1.date_input("Date prévue de début", value=default_debut, format="DD/MM/YYYY", key=f"debut_{mk_dates}_{selected_stage_type}")
-        if selected_stage_type == "Stage rémunéré":
-            fin_max = date_fin_maximale(debut)
-            valeur_fin = default_fin if default_fin and debut == default_debut and debut <= default_fin <= fin_max else fin_max
-            fin = d2.date_input("Date prévue de fin", value=valeur_fin, min_value=debut, max_value=fin_max,
-                                format="DD/MM/YYYY", key=f"fin_{mk_dates}_{debut.isoformat()}")
-            st.info(f"Nombre de jours de stage : **{jours_ouvrables(debut, fin)}** "
-                    f"(vendredi, samedi et jours fériés exclus, {JOURS_MAX_STAGE_REMUNERE} jours au maximum).")
-        else:
-            fin = d2.date_input("Date prévue de fin", value=default_fin or date.today(), format="DD/MM/YYYY",
-                                key=f"fin_libre_{mk_dates}")
+        debut, fin = choisir_dates_stage(main_student.get("departement", DEPARTEMENT_ACTUEL), selected_stage_type,
+                                         normalize_matricule(main_student["matricule"]), pending_request)
         with st.form("stage_group_form"):
             c1,c2 = st.columns(2)
             entreprise = c1.text_input("Nom de l'entreprise *", value=(pending_request or {}).get("entreprise", ""))
@@ -3184,10 +3317,11 @@ elif page == "Demande de stage":
             if not programme.strip(): errors.append("Le programme détaillé du stage est obligatoire.")
             if not superviseur.strip(): errors.append("Veuillez choisir un enseignant superviseur permanent.")
             if superviseur not in permanent_teachers: errors.append("L'enseignant choisi doit être un Permanent.")
-            if fin < debut: errors.append("La date de fin doit être postérieure ou égale à la date de début.")
+            if debut is None: errors.append("Aucune date de stage disponible dans le calendrier du Chef de département.")
+            elif fin < debut: errors.append("La date de fin doit être postérieure ou égale à la date de début.")
             if selected_stage_type == "Stage rémunéré":
                 if not zone_indemnite: errors.append("Cochez « Stage à Sidi Bel Abbès » ou « Hors Sidi Bel Abbès ».")
-                if fin >= debut and not 1 <= jours_ouvrables(debut, fin) <= JOURS_MAX_STAGE_REMUNERE:
+                if debut is not None and fin >= debut and not 1 <= jours_ouvrables(debut, fin) <= JOURS_MAX_STAGE_REMUNERE:
                     errors.append(f"La période doit compter de 1 à {JOURS_MAX_STAGE_REMUNERE} jours de stage (vendredi, samedi et jours fériés exclus).")
             for p_chk in participants:
                 pk_chk = normalize_matricule(p_chk.get("matricule", ""))
@@ -3250,15 +3384,13 @@ elif page == "Demande de stage":
                             ccp_number=?,cheque_barre=COALESCE(?,cheque_barre),adresse_domicile=?,
                             signed_pdf=NULL, signed_upload_date=NULL, chef_avis=NULL, chef_avis_date=NULL,
                             chef_observation=NULL, statut='En attente du document signé' WHERE id=?""", values + (main_ccp, main_cheque, main_student.get("adresse_domicile", ""), rid))
-                        edit_auth_row = con.execute("SELECT matricule_key, motif FROM autorisations_modification WHERE demande_id=?", (rid,)).fetchone()
                         con.execute("UPDATE dossiers_etudiants SET vice_dean_avis=NULL, vice_dean_date=NULL, vice_dean_comment=NULL WHERE demande_id=?", (rid,))
                         con.execute("INSERT INTO historique_evenements (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details) VALUES (?,?,?,?,?,?,?,?,?)",
                             (rid, main_student.get("matricule", ""), main_student.get("nom", ""), main_student.get("prenom", ""),
-                             "Demande modifiée par l'étudiant après autorisation du Chef", datetime.now().isoformat(timespec="seconds"),
+                             "Demande modifiée par l'étudiant", datetime.now().isoformat(timespec="seconds"),
                              "Étudiant", "Avis précédents réinitialisés — nouvelle signature et nouveaux avis requis",
-                             (edit_auth_row[1] if edit_auth_row else "") or "Modification autorisée"))
+                             "Modification libre par l'étudiant"))
                         con.execute("DELETE FROM autorisations_modification WHERE demande_id=?", (rid,))
-                        con.execute("DELETE FROM paiements WHERE cle LIKE ?", (f"D{rid}:%",))
                     else:
                         cur = con.execute("""INSERT INTO demandes (date_soumission,departement,matricule,nom,prenom,nom_arabe,prenom_arabe,
                             promotion,groupe,sous_groupe,telephone,email,entreprise,secteur,adresse_entreprise,wilaya_entreprise,
@@ -3363,19 +3495,13 @@ elif page == "Demande de stage":
             visit_pending_row = con_visit_lookup.execute("""SELECT r.* FROM demandes r
                 LEFT JOIN autorisations_modification a ON a.demande_id=r.id
                 WHERE r.matricule=? AND r.type_demande='Visite en entreprise' AND COALESCE(r.annulee, 0)=0
-                  AND (r.signed_pdf IS NULL OR a.demande_id IS NOT NULL)
                 ORDER BY CASE WHEN a.demande_id IS NOT NULL THEN 0 ELSE 1 END, r.id DESC LIMIT 1""",
                 (normalize_matricule(main_student['matricule']),)).fetchone()
             visit_cols = [x[1] for x in con_visit_lookup.execute("PRAGMA table_info(demandes)")]
         visit_pending = dict(zip(visit_cols, visit_pending_row)) if visit_pending_row else None
-        visit_edit_authorized = False
         if visit_pending:
-            with db_connect() as con_visit_auth:
-                visit_edit_authorized = con_visit_auth.execute("SELECT 1 FROM autorisations_modification WHERE demande_id=?", (visit_pending['id'],)).fetchone() is not None
-            if visit_pending.get('signed_pdf') and visit_edit_authorized:
-                st.warning("Le Chef de département a autorisé la modification de cette visite. Après modification, vous devrez télécharger et téléverser à nouveau le document signé.")
-            elif not visit_pending.get('signed_pdf'):
-                st.info("Votre demande de visite déjà enregistrée est reprise ci-dessous. Vous pouvez compléter ou corriger les renseignements avant le dépôt du document signé.")
+            st.info("Votre demande de visite enregistrée est reprise ci-dessous et vous pouvez la modifier. "
+                    "Après modification, le Chef de département donnera un nouvel avis.")
         else:
             st.info("Votre demande est traitée comme une visite en entreprise. Le document officiel Visite.docx sera généré automatiquement dès l'envoi.")
         with st.form("visit_form"):
@@ -3670,6 +3796,7 @@ elif page == "Administration":
                 con.execute("DELETE FROM autorisations_nouveau_stage")
                 con.execute("DELETE FROM dossiers_etudiants")
                 con.execute("DELETE FROM paiements WHERE cle LIKE 'D%'")
+                con.execute("DELETE FROM etat_valide")
                 con.execute("DELETE FROM sqlite_sequence WHERE name IN ('demandes', 'dossiers_etudiants')")
                 con.commit()
             for session_key in ("active_request_id", "active_pdf"):
@@ -3775,12 +3902,13 @@ elif page == "Chef de département":
         departement_chef = st.selectbox("Département à traiter", DEPARTEMENTS_FGE, key="chef_department_filter")
         render_stage_dashboard(students, DB_FILE, "chef", departement=departement_chef)
         render_etat_engagement(departement_chef, "chef")
+        render_calendrier_stages(departement_chef)
         render_jours_feries("chef")
         st.divider()
         with db_connect() as con:
             ensure_all_dossiers(con)
             con.commit()
-            chef_data = pd.read_sql_query("SELECT id, date_soumission, matricule, nom, prenom, entreprise, sujet_stage, statut, type_demande FROM demandes WHERE type_demande IN ('Stage rémunéré','Stage non rémunéré') AND COALESCE(departement, ?) = ? ORDER BY id DESC", con, params=(DEPARTEMENT_ELT, departement_chef))
+            chef_data = pd.read_sql_query("SELECT id, date_soumission, matricule, nom, prenom, entreprise, sujet_stage, statut, type_demande, chef_avis, (id IN (SELECT demande_id FROM etat_valide)) AS deja_acceptee FROM demandes WHERE type_demande IN ('Stage rémunéré','Stage non rémunéré') AND COALESCE(departement, ?) = ? ORDER BY id DESC", con, params=(DEPARTEMENT_ELT, departement_chef))
         with db_connect() as con_hist_chef:
             chef_history = pd.read_sql_query("""SELECT id AS reference_interne, date_soumission AS date_demande,
                 departement, filiere, specialite, structure, matricule, nom, prenom, nom_arabe, prenom_arabe, promotion, groupe, sous_groupe,
@@ -3815,8 +3943,21 @@ elif page == "Chef de département":
             if not chef_df.empty:
                 st.download_button("📊 Excel — demandes par étudiant et leur avis", df_to_excel_bytes(chef_df),
                                    f"Demandes_et_avis_{'TLC' if departement_chef == DEPARTEMENT_TLC else 'ELT'}_FGE_2026-2027.xlsx", XLSX_MIME, key="chef_excel")
-            ids = chef_data["id"].tolist()
-            selected_chef = st.selectbox("Demande à traiter", ids, format_func=lambda x: f"{reference_demande(x, chef_data.loc[chef_data.id==x, 'type_demande'].iloc[0])} — " + str(chef_data.loc[chef_data.id==x, "nom"].iloc[0]) + " " + str(chef_data.loc[chef_data.id==x, "prenom"].iloc[0]))
+            def etat_chef(x):
+                ligne = chef_data.loc[chef_data.id == x].iloc[0]
+                avis = str(ligne["chef_avis"] or "").strip()
+                if avis == AVIS_CHEF_FAV:
+                    return "✅ Acceptée"
+                if avis == AVIS_CHEF_DEF:
+                    return "❌ Refusée"
+                return "⚠️ Déjà acceptée, puis modifiée" if ligne["deja_acceptee"] else "⏳ En attente"
+
+            modifiees = int(((chef_data["deja_acceptee"] == 1) & chef_data["chef_avis"].isna()).sum())
+            if modifiees:
+                st.warning(f"⚠️ {modifiees} demande(s) déjà acceptée(s) ont été modifiées et attendent un nouvel avis.")
+            # Les demandes sans avis apparaissent en premier.
+            ids = chef_data.sort_values("chef_avis", key=lambda c: c.notna(), kind="stable")["id"].tolist()
+            selected_chef = st.selectbox("Demande à traiter", ids, format_func=lambda x: f"{reference_demande(x, chef_data.loc[chef_data.id==x, 'type_demande'].iloc[0])} — " + str(chef_data.loc[chef_data.id==x, "nom"].iloc[0]) + " " + str(chef_data.loc[chef_data.id==x, "prenom"].iloc[0]) + " — " + etat_chef(x))
             with db_connect() as con:
                 con.row_factory = sqlite3.Row
                 rec = con.execute("SELECT * FROM demandes WHERE id=?", (selected_chef,)).fetchone()
@@ -3824,6 +3965,20 @@ elif page == "Chef de département":
                 dossiers = [dict(x) for x in con.execute(
                     "SELECT * FROM dossiers_etudiants WHERE demande_id=? ORDER BY id", (selected_chef,))]
             st.write(f"**Statut de la demande :** {rec.get('statut') or '—'}")
+            if not (rec.get("chef_avis") or "").strip():
+                with db_connect() as con:
+                    anciennes = pd.read_sql_query("""SELECT nom AS "Nom", prenom AS "Prénom", date_debut AS "Début",
+                        date_fin AS "Fin", entreprise AS "Entreprise", wilaya AS "Wilaya", zone AS "Zone",
+                        ccp AS "N° CCP" FROM etat_valide WHERE demande_id=?""", con, params=(selected_chef,))
+                if not anciennes.empty:
+                    anciennes["Zone"] = anciennes["Zone"].map(ZONES_INDEMNITE).fillna("—")
+                    nouvelle_zone = ZONES_INDEMNITE.get(rec.get("zone_indemnite"), "—")
+                    st.warning("**Demande déjà acceptée, puis modifiée par l'étudiant.** Un avis favorable remplace les "
+                               "données du fichier comptable. Un avis défavorable retire l'ancienne demande du fichier.")
+                    st.caption("Ancienne version acceptée (actuellement dans le fichier comptable) :")
+                    st.dataframe(anciennes, use_container_width=True, hide_index=True)
+                    st.caption(f"Nouvelle version : du {rec.get('date_debut')} au {rec.get('date_fin')} — "
+                               f"{rec.get('entreprise')} ({rec.get('wilaya_entreprise') or '—'}) — {nouvelle_zone}")
             annulee_chef = bool(rec.get("annulee"))
             if annulee_chef:
                 st.warning(f"🚫 Demande annulée par l'étudiant le {rec.get('date_annulation') or '—'}. "
@@ -3839,17 +3994,6 @@ elif page == "Chef de département":
                 elif avis_stage_chef == AVIS_CHEF_DEF:
                     st.error(f"Avis défavorable du Chef de département enregistré le {rec.get('chef_avis_date') or '—'}.")
                 observation_stage_chef = st.text_area("Observation du Chef de département", value=rec.get("chef_observation") or "", key=f"chef_stage_comment_{selected_chef}")
-                # Le Chef peut autoriser explicitement une édition, même après un avis favorable.
-                edit_reason = st.text_input("Motif de l'autorisation de modification (facultatif)", key=f"chef_edit_reason_{selected_chef}")
-                if st.button("✏️ Autoriser l'étudiant à modifier cette demande", key=f"chef_allow_edit_{selected_chef}", disabled=annulee_chef):
-                    with db_connect() as con_edit:
-                        con_edit.execute("INSERT INTO autorisations_modification (demande_id,matricule_key,autorise_le,autorise_par,motif) VALUES (?,?,?,?,?) ON CONFLICT(demande_id) DO UPDATE SET matricule_key=excluded.matricule_key,autorise_le=excluded.autorise_le,autorise_par=excluded.autorise_par,motif=excluded.motif",
-                            (selected_chef, normalize_matricule(rec.get("matricule", "")), datetime.now().isoformat(timespec="seconds"), "Chef de département", edit_reason.strip()))
-                        con_edit.execute("INSERT INTO historique_evenements (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details) VALUES (?,?,?,?,?,?,?,?,?)",
-                            (selected_chef, rec.get("matricule", ""), rec.get("nom", ""), rec.get("prenom", ""), "Modification autorisée par le Chef de département", datetime.now().isoformat(timespec="seconds"), "Chef de département", rec.get("chef_avis") or "En attente", edit_reason.strip()))
-                        con_edit.commit()
-                    st.success("Autorisation enregistrée. L'étudiant pourra modifier sa demande lors de sa prochaine connexion avec son matricule.")
-                    st.rerun()
                 cs1, cs2 = st.columns(2)
                 stage_chef_fav = cs1.button("✅ Avis favorable du Chef", type="primary", key=f"chef_stage_fav_{selected_chef}", disabled=annulee_chef, use_container_width=True)
                 stage_chef_def = cs2.button("❌ Avis défavorable du Chef", key=f"chef_stage_def_{selected_chef}", disabled=annulee_chef, use_container_width=True)
@@ -3861,6 +4005,7 @@ elif page == "Chef de département":
                     with db_connect() as con_dec:
                         con_dec.execute("UPDATE demandes SET chef_avis=?, chef_avis_date=?, chef_observation=?, statut=? WHERE id=?",
                                         (decision_chef, date_decision_chef, observation_stage_chef.strip(), statut_chef, selected_chef))
+                        appliquer_decision_chef(con_dec, selected_chef, stage_chef_fav)
                         con_dec.execute("INSERT INTO historique_evenements (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details) VALUES (?,?,?,?,?,?,?,?,?)",
                             (selected_chef, rec.get("matricule", ""), rec.get("nom", ""), rec.get("prenom", ""), "Avis du Chef de département enregistré", date_decision_chef, "Chef de département", decision_chef, observation_stage_chef.strip()))
                         con_dec.commit()
@@ -4001,16 +4146,6 @@ elif page == "Chef de département":
                 observation_chef = st.text_area("Observation du Chef de département",
                     value=selected_visit_row.get("chef_observation") or "",
                     key=f"chef_visit_comment_{selected_visit}")
-                visit_edit_reason = st.text_input("Motif d'autorisation de modification (visite)", key=f"chef_visit_edit_reason_{selected_visit}")
-                if st.button("✏️ Autoriser la modification de cette visite", key=f"chef_visit_allow_edit_{selected_visit}", disabled=visite_annulee):
-                    with db_connect() as con_edit_visit:
-                        con_edit_visit.execute("INSERT INTO autorisations_modification (demande_id,matricule_key,autorise_le,autorise_par,motif) VALUES (?,?,?,?,?) ON CONFLICT(demande_id) DO UPDATE SET matricule_key=excluded.matricule_key,autorise_le=excluded.autorise_le,autorise_par=excluded.autorise_par,motif=excluded.motif",
-                            (selected_visit, normalize_matricule(selected_visit_row.get("matricule", "")), datetime.now().isoformat(timespec="seconds"), "Chef de département", visit_edit_reason.strip()))
-                        con_edit_visit.execute("INSERT INTO historique_evenements (demande_id,matricule,nom,prenom,evenement,date_evenement,auteur,avis_associe,details) VALUES (?,?,?,?,?,?,?,?,?)",
-                            (selected_visit, selected_visit_row.get("matricule", ""), selected_visit_row.get("nom", ""), selected_visit_row.get("prenom", ""), "Modification de visite autorisée par le Chef", datetime.now().isoformat(timespec="seconds"), "Chef de département", selected_visit_row.get("chef_avis") or "En attente", visit_edit_reason.strip()))
-                        con_edit_visit.commit()
-                    st.success("L'étudiant est autorisé à modifier cette visite.")
-                    st.rerun()
                 ca1, ca2 = st.columns(2)
                 chef_fav = ca1.button("✅ Accorder l'avis favorable", type="primary",
                     key=f"chef_visit_fav_{selected_visit}", disabled=visite_annulee, use_container_width=True)
