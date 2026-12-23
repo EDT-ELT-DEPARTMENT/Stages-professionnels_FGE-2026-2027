@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 import os, re, sqlite3, json, io, shutil, unicodedata, time
 import html
 import base64, zlib, tempfile
+from copy import copy
 from docx import Document
 from docx.shared import Cm, Pt, RGBColor
 from docx.oxml import OxmlElement
@@ -385,7 +386,7 @@ def remplir_tableau_assiduite(doc, date_debut, date_fin):
     current = debut
     while current <= fin:
         # En Algérie, vendredi (4) et samedi (5) ne sont pas des jours de stage.
-        if current.weekday() not in (4, 5):
+        if est_jour_de_stage(current):
             jours.append(current)
         current += timedelta(days=1)
     if not jours:
@@ -1141,6 +1142,7 @@ def init_db():
             "signed_upload_date": "TEXT",
             # Masquage de l'affichage historique sans supprimer les décisions validées.
             "historique_efface": "INTEGER DEFAULT 0",
+            "zone_indemnite": "TEXT",
             # Annulation par l'étudiant (la demande reste conservée) et copie du formulaire PDF généré.
             "annulee": "INTEGER DEFAULT 0", "date_annulation": "TEXT", "motif_annulation": "TEXT",
             "statut_avant_annulation": "TEXT", "formulaire_pdf": "BLOB",
@@ -1186,6 +1188,12 @@ def init_db():
             vice_dean_avis TEXT, vice_dean_date TEXT, vice_dean_comment TEXT,
             UNIQUE(demande_id, matricule_key)
         )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS jours_feries (
+            jour TEXT PRIMARY KEY, libelle TEXT DEFAULT '', exclu INTEGER DEFAULT 1)""")
+        con.executemany("INSERT OR IGNORE INTO jours_feries (jour, libelle) VALUES (?,?)", list(FERIES_ALGERIE.items()))
+        con.execute("""CREATE TABLE IF NOT EXISTS paiements (
+            cle TEXT PRIMARY KEY, zone TEXT, jours_exclus INTEGER DEFAULT 0, observation TEXT DEFAULT '',
+            modifie_le TEXT)""")
         ensure_all_dossiers(con)
         con.commit()
 
@@ -1713,6 +1721,437 @@ def colored_dashboard_excel(sheets):
                 ws.column_dimensions[ws.cell(row=1, column=idx).column_letter].width = min(max(14, longest + 2), 42)
             ws.sheet_view.showGridLines = False
     return buf.getvalue()
+
+# ───────────────────── État d'engagement d'indemnité étudiants (Excel) ─────────
+# Le classeur est reconstruit à chaque affichage à partir de la base : toute demande de stage rémunéré
+# enregistrée y figure automatiquement. Le fichier du dépôt sert de modèle et n'est jamais modifié.
+JOURS_MAX_STAGE_REMUNERE = 15          # journées de stage, vendredi et samedi exclus
+INDEMNITE_JOUR_SBA = 500               # DA, stage dans la wilaya de Sidi Bel Abbès
+INDEMNITE_JOUR_HORS_WILAYA = 2200      # DA, stage hors wilaya
+ZONES_INDEMNITE = {"sba": "Stage à Sidi Bel Abbès", "hors": "Hors Sidi Bel Abbès"}
+TAUX_ZONE = {"sba": INDEMNITE_JOUR_SBA, "hors": INDEMNITE_JOUR_HORS_WILAYA}
+FERIES_EXCLUS = set()                  # rechargé à chaque exécution depuis la table jours_feries
+
+
+def charger_feries_exclus():
+    with db_connect() as con:
+        return {date.fromisoformat(r[0]) for r in con.execute("SELECT jour FROM jours_feries WHERE exclu=1")}
+
+
+def est_jour_de_stage(jour):
+    """Ni vendredi (4), ni samedi (5), ni jour férié exclu par l'administration."""
+    return jour.weekday() not in (4, 5) and jour not in FERIES_EXCLUS
+
+
+def jours_ouvrables(debut, fin):
+    """Nombre de journées de stage entre deux dates incluses."""
+    return sum(est_jour_de_stage(debut + timedelta(days=i)) for i in range((fin - debut).days + 1))
+
+
+def date_fin_maximale(debut):
+    """Date de la 15e journée de stage à partir de la date de début."""
+    jour, total = debut, int(est_jour_de_stage(debut))
+    while total < JOURS_MAX_STAGE_REMUNERE:
+        jour += timedelta(days=1)
+        total += est_jour_de_stage(jour)
+    return jour
+
+
+def annee_universitaire(jour):
+    """Première année civile de l'année universitaire (septembre à août)."""
+    return jour.year if jour.month >= 9 else jour.year - 1
+
+
+def _sans_accents(texte):
+    decompose = unicodedata.normalize("NFKD", str(texte or ""))
+    return "".join(c for c in decompose if not unicodedata.combining(c)).lower()
+
+
+def _zone_indemnite(zone, wilaya, adresse):
+    if zone in ZONES_INDEMNITE:
+        return zone
+    # Demandes antérieures à l'ajout du choix : déduction d'après la wilaya, sinon l'adresse.
+    texte = _sans_accents(wilaya or adresse).replace("-", " ")
+    return "sba" if "bel abbes" in texte or re.search(r"\bsba\b", texte) else "hors"
+
+
+def nombre_en_lettres(n):
+    """Entier positif écrit en français."""
+    unites = ["zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze",
+              "douze", "treize", "quatorze", "quinze", "seize", "dix-sept", "dix-huit", "dix-neuf"]
+    dizaines = {2: "vingt", 3: "trente", 4: "quarante", 5: "cinquante", 6: "soixante", 8: "quatre-vingt"}
+
+    def sous_cent(v, final):
+        if v < 20:
+            return unites[v]
+        d, u = divmod(v, 10)
+        if d in (7, 9):
+            d, u = d - 1, u + 10
+        if u == 0:
+            return dizaines[d] + ("s" if d == 8 and final else "")
+        liaison = " et " if u in (1, 11) and d != 8 else "-"
+        return dizaines[d] + liaison + unites[u]
+
+    def sous_mille(v, final):
+        c, reste = divmod(v, 100)
+        mots = []
+        if c:
+            mots.append(("" if c == 1 else unites[c] + " ") + "cent" + ("s" if c > 1 and not reste and final else ""))
+        if reste:
+            mots.append(sous_cent(reste, final))
+        return " ".join(mots)
+
+    if n == 0:
+        return unites[0]
+    mots = []
+    millions, n = divmod(n, 1_000_000)
+    milliers, n = divmod(n, 1000)
+    if millions:
+        mots.append(nombre_en_lettres(millions) + " million" + ("s" if millions > 1 else ""))
+    if milliers:
+        mots.append("mille" if milliers == 1 else sous_mille(milliers, False) + " mille")
+    if n:
+        mots.append(sous_mille(n, True))
+    return " ".join(mots)
+
+
+def _modele_etat_engagement():
+    for chemin in sorted(APP_DIR.glob("*.xlsx"), key=lambda p: len(p.name)):
+        nom = _sans_accents(chemin.name)
+        if "etat" in nom and "engagement" in nom:
+            return chemin
+    return None
+
+
+def lignes_etat_engagement(con, departement):
+    """Une ligne par étudiant et par stage rémunéré (hors demandes annulées ou avec avis défavorable)."""
+    cur = con.execute("""SELECT r.id, d.matricule_key, d.nom, d.prenom,
+            COALESCE(NULLIF(d.promotion, ''), r.promotion), r.date_debut, r.date_fin, r.entreprise,
+            r.wilaya_entreprise, r.adresse_entreprise, r.zone_indemnite, d.ccp_number
+        FROM dossiers_etudiants d JOIN demandes r ON r.id = d.demande_id
+        WHERE COALESCE(r.type_demande, 'Stage rémunéré') = 'Stage rémunéré'
+          AND COALESCE(r.annulee, 0) = 0
+          AND COALESCE(r.chef_avis, '') <> ? AND COALESCE(d.vice_dean_avis, '') <> ?
+          AND COALESCE(r.departement, ?) = ?
+        ORDER BY r.id DESC, d.id""", (AVIS_CHEF_DEF, AVIS_DEF, DEPARTEMENT_ELT, departement))
+    lignes, periodes = [], {}
+    for rid, mat, nom, prenom, promo, d1, d2, entreprise, wilaya, adresse, zone, ccp in cur.fetchall():
+        try:
+            debut, fin = date.fromisoformat(str(d1)[:10]), date.fromisoformat(str(d2)[:10])
+        except ValueError:
+            continue
+        # Deux demandes du même étudiant sur des dates qui se chevauchent : seule la plus récente compte.
+        if any(debut <= f and fin >= d for d, f in periodes.get(mat, [])):
+            continue
+        periodes.setdefault(mat, []).append((debut, fin))
+        lignes.append({
+            "cle": f"D{rid}:{mat}", "annee": annee_universitaire(debut), "tri": debut,
+            "nom": f"{nom or ''} {prenom or ''}".strip().upper(), "option": promo or "",
+            "debut": debut.strftime("%d-%m-%Y"), "fin": fin.strftime("%d-%m-%Y"),
+            "lieu": " - ".join(x.strip() for x in (entreprise, wilaya) if x and x.strip()),
+            "base": min(jours_ouvrables(debut, fin), JOURS_MAX_STAGE_REMUNERE),
+            "zone_base": _zone_indemnite(zone, wilaya, adresse),
+            "ccp": str(ccp or "").strip(),
+        })
+    return sorted(lignes, key=lambda x: (x["tri"], x["nom"]))
+
+
+def lignes_du_modele(feuille):
+    """Lignes déjà présentes dans le fichier Excel du dépôt (historique)."""
+    titre = re.search(r"(\d{4})\s*/\s*\d{4}", str(feuille["A5"].value or ""))
+    lignes = []
+    for r in range(8, feuille.max_row + 1):
+        v = [feuille.cell(r, c).value for c in range(1, 13)]
+        if not isinstance(v[0], int) or not v[1]:
+            continue
+        lignes.append({
+            "cle": f"M{r}:{v[1]}", "ligne": r, "annee": int(titre.group(1)) if titre else 2025,
+            "nom": v[1], "option": v[3] or "", "debut": str(v[4] or ""), "fin": str(v[5] or ""),
+            "lieu": v[6] or "", "base": int(v[7] or 0),
+            "zone_base": "sba" if v[8] == INDEMNITE_JOUR_SBA else "hors", "ccp": str(v[11] or ""),
+        })
+    return lignes
+
+
+def appliquer_paiements(con, lignes):
+    """Ajoute à chaque ligne les corrections enregistrées par la comptabilité."""
+    saisies = {r[0]: r[1:] for r in con.execute("SELECT cle, zone, jours_exclus, observation FROM paiements")}
+    for x in lignes:
+        zone, exclus, observation = saisies.get(x["cle"], (None, 0, ""))
+        x["zone"] = zone if zone in ZONES_INDEMNITE else x["zone_base"]
+        x["exclus"] = min(max(int(exclus or 0), 0), x["base"])
+        x["observation"] = observation or ""
+        x["jours"] = x["base"] - x["exclus"]
+        x["total"] = x["jours"] * TAUX_ZONE[x["zone"]]
+    return lignes
+
+
+def _formule_arrete(montant, ligne_total):
+    """Somme en lettres ; si le total est modifié dans Excel, la phrase affiche le nouveau montant en chiffres."""
+    lettres = nombre_en_lettres(montant)
+    de = "de " if lettres.endswith(("million", "millions")) else ""
+    chiffres = f"{montant:,}".replace(",", " ")
+    debut = "Arrêté le présent état à la somme de : "
+    phrase = f"{debut}{lettres[0].upper()}{lettres[1:]} {de}dinars algériens ({chiffres},00 DA)."
+    # Excel limite chaque texte d'une formule à 255 caractères.
+    morceaux = "&".join(f'"{phrase[i:i + 200]}"' for i in range(0, len(phrase), 200))
+    return f'=IF(J{ligne_total}={montant},{morceaux},"{debut}"&TEXT(J{ligne_total},"0")&",00 DA.")'
+
+
+def _colonnes_paiement(ws, lignes, ligne_total):
+    """Ajoute les listes de choix : lieu du stage (M), jours exclus (N) et observation (O)."""
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    for col, titre, largeur in ((13, "Lieu (à choisir)", 27), (14, "Jours exclus", 14), (15, "Observation", 30)):
+        ws.cell(7, col, titre)._style = copy(ws.cell(7, 12)._style)
+        ws.column_dimensions["ABCDEFGHIJKLMNO"[col - 1]].width = largeur
+        ws.cell(ligne_total, col)._style = copy(ws.cell(ligne_total, 12)._style)
+    choix = DataValidation(type="list", formula1='"' + ",".join(ZONES_INDEMNITE.values()) + '"', allow_blank=False,
+                           showErrorMessage=True, error="Choisissez une valeur de la liste.")
+    nombre = DataValidation(type="whole", operator="between", formula1="0", formula2=str(JOURS_MAX_STAGE_REMUNERE),
+                            showErrorMessage=True, error=f"Entier de 0 à {JOURS_MAX_STAGE_REMUNERE}.")
+    ws.add_data_validation(choix)
+    ws.add_data_validation(nombre)
+    for x in lignes:
+        r = x["ligne"]
+        for col, valeur in ((13, ZONES_INDEMNITE[x["zone"]]), (14, x["exclus"]),
+                            (15, ILLEGAL_CHARACTERS_RE.sub("", x["observation"]))):
+            ws.cell(r, col)._style = copy(ws.cell(r, 4)._style)
+            ws.cell(r, col).value = valeur
+        ws.cell(r, 15).data_type = "s"
+        choix.add(f"M{r}")
+        nombre.add(f"N{r}")
+        ws.cell(r, 8).value = f"=MAX(0,{x['base']}-N{r})"
+        ws.cell(r, 9).value = (f'=IF(M{r}="{ZONES_INDEMNITE["sba"]}",{INDEMNITE_JOUR_SBA},'
+                               f'IF(M{r}="{ZONES_INDEMNITE["hors"]}",{INDEMNITE_JOUR_HORS_WILAYA},0))')
+    arrete = next((r for r in range(ligne_total + 1, ws.max_row + 1)
+                   if str(ws.cell(r, 1).value or "").startswith("Arrêté")), ligne_total + 2)
+    ws.cell(arrete, 1).value = _formule_arrete(sum(x["total"] for x in lignes), ligne_total)
+    # Impression : page A4 paysage, toutes les colonnes sur la largeur.
+    ws.freeze_panes = "C8"
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_area = f"A1:O{arrete}"
+    ws.print_title_rows = "7:7"
+
+
+def _ligne_total(ws):
+    return next(r for r in range(8, ws.max_row + 1) if str(ws.cell(r, 1).value or "").startswith("TOTAL"))
+
+
+def _feuille_annee(wb, modele, annee, lignes):
+    """Crée la feuille d'une année universitaire avec la présentation du modèle."""
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    def styles(ligne):
+        return [copy(modele.cell(ligne, c)._style) for c in range(1, 13)], modele.row_dimensions[ligne].height
+
+    ligne_total = _ligne_total(modele)
+    style_donnee, style_total = styles(8), styles(ligne_total)
+    style_arrete = styles(next((r for r in range(ligne_total + 1, modele.max_row + 1)
+                                if str(modele.cell(r, 1).value or "").startswith("Arrêté")), modele.max_row))
+
+    nom_feuille = f"{annee}-{annee + 1}"
+    if nom_feuille in wb.sheetnames:
+        wb.remove(wb[nom_feuille])
+    ws = wb.copy_worksheet(modele)
+    ws.title = nom_feuille
+    for plage in list(ws.merged_cells.ranges):
+        if plage.max_row >= 8:
+            ws.unmerge_cells(str(plage))
+    ws.delete_rows(8, ws.max_row)
+    for r in [r for r in ws.row_dimensions if r >= 8]:
+        del ws.row_dimensions[r]
+    ws["A5"] = f"ÉTAT D'ENGAGEMENT D'INDEMNITÉ ÉTUDIANTS — ANNÉE UNIVERSITAIRE {annee}/{annee + 1}"
+
+    def ecrire(ligne, valeurs, style):
+        for col, valeur in enumerate(valeurs, start=1):
+            cellule = ws.cell(ligne, col)
+            cellule._style = copy(style[0][col - 1])
+            cellule.value = valeur
+        if style[1]:
+            ws.row_dimensions[ligne].height = style[1]
+
+    def texte(valeur):
+        return ILLEGAL_CHARACTERS_RE.sub("", str(valeur))
+
+    for i, x in enumerate(lignes, start=1):
+        r = x["ligne"] = 7 + i
+        ecrire(r, [i, texte(x["nom"]), annee + 1, texte(x["option"]), x["debut"], x["fin"], texte(x["lieu"]),
+                   None, None, f"=H{r}*I{r}", "CCP", texte(x["ccp"])], style_donnee)
+        # Une saisie d'étudiant commençant par « = » reste du texte, jamais une formule.
+        for col in (2, 4, 7, 12):
+            ws.cell(r, col).data_type = "s"
+
+    fin_donnees = 7 + len(lignes)
+    total = fin_donnees + 1
+    valeurs = [None] * 12
+    valeurs[0] = "TOTAL GÉNÉRAL"
+    valeurs[7] = f"=SUM(H8:H{fin_donnees})" if lignes else 0
+    valeurs[9] = f"=SUM(J8:J{fin_donnees})" if lignes else 0
+    ecrire(total, valeurs, style_total)
+    ws.merge_cells(start_row=total, start_column=1, end_row=total, end_column=7)
+    ecrire(total + 2, ["Arrêté"] + [None] * 11, style_arrete)
+    ws.merge_cells(start_row=total + 2, start_column=1, end_row=total + 2, end_column=12)
+    _colonnes_paiement(ws, lignes, total)
+    return ws
+
+
+def donnees_etat(con, departement):
+    """Classeur modèle, lignes historiques et lignes issues des demandes, corrections comprises."""
+    from openpyxl import load_workbook
+    chemin = _modele_etat_engagement()
+    if chemin is None:
+        return None
+    wb = load_workbook(chemin)
+    # L'historique du modèle concerne uniquement l'électrotechnique.
+    historiques = lignes_du_modele(wb.worksheets[0]) if departement == DEPARTEMENT_ELT else []
+    return (wb, appliquer_paiements(con, historiques),
+            appliquer_paiements(con, lignes_etat_engagement(con, departement)))
+
+
+def construire_etat_engagement(con, departement):
+    donnees = donnees_etat(con, departement)
+    if donnees is None:
+        return None
+    wb, historiques, lignes = donnees
+    originales = list(wb.worksheets)
+    modele = originales[0]
+    annees = sorted({x["annee"] for x in lignes} | {annee_universitaire(date.today())})
+    for annee in annees:
+        feuille = _feuille_annee(wb, modele, annee, [x for x in lignes if x["annee"] == annee])
+    if departement == DEPARTEMENT_ELT:
+        _colonnes_paiement(modele, historiques, _ligne_total(modele))
+    else:
+        for ws in originales:
+            wb.remove(ws)
+    wb.active = wb.index(feuille)
+    for ws in wb.worksheets:
+        ws.sheet_view.tabSelected = ws is feuille
+    tampon = io.BytesIO()
+    wb.save(tampon)
+    return tampon.getvalue()
+
+
+def render_etat_engagement(departement, prefix):
+    st.markdown("### 💰 État d'engagement d'indemnité étudiants")
+    try:
+        with db_connect() as con:
+            ensure_all_dossiers(con)
+            con.commit()
+            contenu = construire_etat_engagement(con, departement)
+    except Exception as exc:
+        st.error(f"Impossible de préparer l'état d'engagement : {exc}")
+        return
+    if contenu is None:
+        st.error("Fichier modèle « Etat_Engagement….xlsx » introuvable à côté de app.py.")
+        return
+    st.caption("Mis à jour automatiquement avec les demandes de stage rémunéré et les saisies de la comptabilité. "
+               "Une feuille par année universitaire.")
+    st.download_button("📊 Télécharger l'état d'engagement (Excel)", contenu,
+                       f"Etat_Engagement_Indemnite_Etudiants_{'TLC' if departement == DEPARTEMENT_TLC else 'ELT'}.xlsx",
+                       XLSX_MIME, key=f"{prefix}_etat_engagement")
+
+
+def render_jours_feries(prefix):
+    """Choix des jours fériés exclus du décompte (administration, chef de département, comptabilité)."""
+    message = st.session_state.pop(f"{prefix}_feries_ok", None)
+    if message:
+        st.success(message)
+    with st.expander("📅 Jours fériés à exclure des stages"):
+        st.caption("Les jours cochés ne comptent pas, comme le vendredi et le samedi : dates proposées à l'étudiant, "
+                   "nombre de jours de l'état et formulaire d'assiduité (documents générés ou régénérés ensuite). "
+                   "Vérifiez les dates des fêtes religieuses.")
+        with db_connect() as con:
+            df = pd.read_sql_query("SELECT jour, libelle, exclu FROM jours_feries ORDER BY jour", con)
+        df["jour"] = pd.to_datetime(df["jour"]).dt.date
+        df["exclu"] = df["exclu"].astype(bool)
+        with st.form(f"{prefix}_feries"):
+            saisie = st.data_editor(df, hide_index=True, use_container_width=True, disabled=["jour"],
+                column_config={"jour": st.column_config.DateColumn("Date", format="DD/MM/YYYY"),
+                               "libelle": "Libellé", "exclu": st.column_config.CheckboxColumn("Exclure")},
+                key=f"{prefix}_feries_table")
+            c1, c2 = st.columns(2)
+            nouveau = c1.date_input("Ajouter un jour (facultatif)", value=None, format="DD/MM/YYYY")
+            libelle = c2.text_input("Libellé du jour ajouté")
+            valider = st.form_submit_button("💾 Enregistrer les jours fériés")
+        if valider:
+            with db_connect() as con:
+                for _, x in saisie.iterrows():
+                    con.execute("UPDATE jours_feries SET libelle=?, exclu=? WHERE jour=?",
+                                (str(x["libelle"] or ""), int(bool(x["exclu"])), x["jour"].isoformat()))
+                if nouveau:
+                    con.execute("""INSERT INTO jours_feries (jour, libelle, exclu) VALUES (?,?,1)
+                        ON CONFLICT(jour) DO UPDATE SET exclu=1""", (nouveau.isoformat(), libelle.strip() or "Jour férié"))
+                con.commit()
+            st.session_state[f"{prefix}_feries_ok"] = "Jours fériés enregistrés."
+            st.rerun()
+
+
+def render_comptabilite(departement):
+    """Affiche l'état d'engagement ; le comptable corrige le lieu et les jours exclus puis enregistre."""
+    message = st.session_state.pop("compta_ok", None)
+    if message:
+        st.success(message)
+    with db_connect() as con:
+        ensure_all_dossiers(con)
+        con.commit()
+        donnees = donnees_etat(con, departement)
+    if donnees is None:
+        st.error("Fichier modèle « Etat_Engagement….xlsx » introuvable à côté de app.py.")
+        return
+    _, historiques, lignes = donnees
+    toutes = historiques + lignes
+    courante = annee_universitaire(date.today())
+    annees = sorted({x["annee"] for x in toutes} | {courante}, reverse=True)
+    annee = st.selectbox("Année universitaire", annees, index=annees.index(courante),
+                         format_func=lambda a: f"{a}/{a + 1}")
+    choisies = [x for x in toutes if x["annee"] == annee]
+    if not choisies:
+        st.info("Aucun stage rémunéré pour cette année.")
+    else:
+        df = pd.DataFrame([{
+            "Nom et Prénom": x["nom"], "Option": x["option"], "DU": x["debut"], "AU": x["fin"],
+            "Lieu de stage": x["lieu"], "Zone": ZONES_INDEMNITE[x["zone"]], "Jours du stage": x["base"],
+            "Jours exclus": x["exclus"], "Jours payés": x["jours"], "Indemnité / jour": TAUX_ZONE[x["zone"]],
+            "Total (DA)": x["total"], "N° CCP": x["ccp"], "Observation": x["observation"],
+        } for x in choisies])
+        modifiables = {"Zone", "Jours exclus", "Observation"}
+        with st.form(f"compta_form_{departement}_{annee}"):
+            saisie = st.data_editor(df, hide_index=True, use_container_width=True,
+                disabled=[c for c in df.columns if c not in modifiables],
+                column_config={
+                    "Zone": st.column_config.SelectboxColumn("Zone", options=list(ZONES_INDEMNITE.values()), required=True),
+                    "Jours exclus": st.column_config.NumberColumn("Jours exclus", min_value=0,
+                                                                  max_value=JOURS_MAX_STAGE_REMUNERE, step=1)},
+                key=f"compta_table_{departement}_{annee}_{'_'.join(x['cle'] for x in choisies)}")
+            valider = st.form_submit_button("💾 Enregistrer", type="primary")
+        if valider:
+            codes = {libelle: code for code, libelle in ZONES_INDEMNITE.items()}
+            with db_connect() as con:
+                for x, (_, s_) in zip(choisies, saisie.iterrows()):
+                    zone = codes.get(s_["Zone"], x["zone"])
+                    exclus = 0 if pd.isna(s_["Jours exclus"]) else min(int(s_["Jours exclus"]), x["base"])
+                    observation = "" if pd.isna(s_["Observation"]) else str(s_["Observation"]).strip()
+                    if (zone, exclus, observation) == (x["zone"], x["exclus"], x["observation"]):
+                        continue
+                    con.execute("""INSERT INTO paiements (cle, zone, jours_exclus, observation, modifie_le)
+                        VALUES (?,?,?,?,?) ON CONFLICT(cle) DO UPDATE SET zone=excluded.zone,
+                        jours_exclus=excluded.jours_exclus, observation=excluded.observation,
+                        modifie_le=excluded.modifie_le""",
+                        (x["cle"], zone, exclus, observation, datetime.now().isoformat(timespec="seconds")))
+                con.commit()
+            st.session_state["compta_ok"] = "Enregistré. Les totaux et le fichier Excel sont à jour."
+            st.rerun()
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Étudiants", len(choisies))
+        c2.metric("Jours payés", sum(x["jours"] for x in choisies))
+        c3.metric("Total général (DA)", f"{sum(x['total'] for x in choisies):,}".replace(",", " "))
+    render_etat_engagement(departement, "compta")
+
 
 def admin_password():
     try: return st.secrets.get("ADMIN_PASSWORD", os.getenv("ADMIN_PASSWORD", ""))
@@ -2299,6 +2738,7 @@ def _init_db_avec_reprises():
     st.stop()
 
 _init_db_avec_reprises()
+FERIES_EXCLUS = charger_feries_exclus()
 if not SOURCE_FILE.exists():
     st.error(f"Fichier source introuvable : {SOURCE_FILE.name}. Placez-le à côté de app.py.")
     st.stop()
@@ -2337,7 +2777,7 @@ except Exception as _exc_sous_titre:
 with st.sidebar:
     st.header("Navigation")
     page = st.radio("Rubrique", ["Demande de stage", "🗑️ Annuler une demande", "Chef de département", "Vice-doyen",
-                                 "Administration"])
+                                 "Administration", "Comptabilité et paiement"])
     st.divider()
     st.caption("FGE • 2026-2027")
 
@@ -2676,6 +3116,23 @@ elif page == "Demande de stage":
         } for p in participants]), use_container_width=True, hide_index=True)
 
         st.markdown('<div class="section">4. Informations sur l’entreprise et le stage</div>', unsafe_allow_html=True)
+        mk_dates = normalize_matricule(main_student["matricule"])
+        d1, d2 = st.columns(2)
+        try: default_debut = date.fromisoformat(str(pending_request.get("date_debut"))) if pending_request and pending_request.get("date_debut") else date.today()
+        except Exception: default_debut = date.today()
+        try: default_fin = date.fromisoformat(str(pending_request.get("date_fin"))) if pending_request and pending_request.get("date_fin") else None
+        except Exception: default_fin = None
+        debut = d1.date_input("Date prévue de début", value=default_debut, format="DD/MM/YYYY", key=f"debut_{mk_dates}_{selected_stage_type}")
+        if selected_stage_type == "Stage rémunéré":
+            fin_max = date_fin_maximale(debut)
+            valeur_fin = default_fin if default_fin and debut == default_debut and debut <= default_fin <= fin_max else fin_max
+            fin = d2.date_input("Date prévue de fin", value=valeur_fin, min_value=debut, max_value=fin_max,
+                                format="DD/MM/YYYY", key=f"fin_{mk_dates}_{debut.isoformat()}")
+            st.info(f"Nombre de jours de stage : **{jours_ouvrables(debut, fin)}** "
+                    f"(vendredi, samedi et jours fériés exclus, {JOURS_MAX_STAGE_REMUNERE} jours au maximum).")
+        else:
+            fin = d2.date_input("Date prévue de fin", value=default_fin or date.today(), format="DD/MM/YYYY",
+                                key=f"fin_libre_{mk_dates}")
         with st.form("stage_group_form"):
             c1,c2 = st.columns(2)
             entreprise = c1.text_input("Nom de l'entreprise *", value=(pending_request or {}).get("entreprise", ""))
@@ -2683,6 +3140,12 @@ elif page == "Demande de stage":
             wilaya = c2.text_input("Wilaya / commune", value=(pending_request or {}).get("wilaya_entreprise", ""))
             tel_ent = c1.text_input("Téléphone de l'entreprise", value=(pending_request or {}).get("telephone_entreprise", ""))
             email_ent = c2.text_input("E-mail de l'entreprise", value=(pending_request or {}).get("email_entreprise", ""))
+            zone_indemnite = None
+            if selected_stage_type == "Stage rémunéré":
+                zones = list(ZONES_INDEMNITE)
+                zone_saved = (pending_request or {}).get("zone_indemnite")
+                zone_indemnite = st.radio("Lieu du stage (détermine l'indemnité) *", zones, format_func=ZONES_INDEMNITE.get, horizontal=True,
+                                          index=zones.index(zone_saved) if zone_saved in zones else None)
             responsable = c1.text_input("Nom du responsable d'accueil", value=(pending_request or {}).get("responsable", ""))
             fonction = c2.text_input("Fonction du responsable", value=(pending_request or {}).get("fonction_responsable", ""))
             domaine = st.text_input("Service ou domaine d'affectation", value=(pending_request or {}).get("domaine_stage", ""))
@@ -2692,13 +3155,6 @@ elif page == "Demande de stage":
             programme = st.text_area("Programme détaillé du stage *",
                                      value=(pending_request or {}).get("programme_stage", ""), height=150,
                                      placeholder="Décrivez les activités prévues, les travaux à réaliser et les objectifs du stage.")
-            d1,d2 = st.columns(2)
-            try: default_debut = date.fromisoformat(str(pending_request.get("date_debut"))) if pending_request and pending_request.get("date_debut") else date.today()
-            except Exception: default_debut = date.today()
-            try: default_fin = date.fromisoformat(str(pending_request.get("date_fin"))) if pending_request and pending_request.get("date_fin") else date.today()
-            except Exception: default_fin = date.today()
-            debut = d1.date_input("Date prévue de début", value=default_debut)
-            fin = d2.date_input("Date prévue de fin", value=default_fin)
             observations = st.text_area("Observations", value=(pending_request or {}).get("observations", ""))
             ccp_inputs, cheque_inputs = {}, {}
             if selected_stage_type == "Stage rémunéré":
@@ -2729,6 +3185,10 @@ elif page == "Demande de stage":
             if not superviseur.strip(): errors.append("Veuillez choisir un enseignant superviseur permanent.")
             if superviseur not in permanent_teachers: errors.append("L'enseignant choisi doit être un Permanent.")
             if fin < debut: errors.append("La date de fin doit être postérieure ou égale à la date de début.")
+            if selected_stage_type == "Stage rémunéré":
+                if not zone_indemnite: errors.append("Cochez « Stage à Sidi Bel Abbès » ou « Hors Sidi Bel Abbès ».")
+                if fin >= debut and not 1 <= jours_ouvrables(debut, fin) <= JOURS_MAX_STAGE_REMUNERE:
+                    errors.append(f"La période doit compter de 1 à {JOURS_MAX_STAGE_REMUNERE} jours de stage (vendredi, samedi et jours fériés exclus).")
             for p_chk in participants:
                 pk_chk = normalize_matricule(p_chk.get("matricule", ""))
                 who = f"{p_chk.get('nom', '')} {p_chk.get('prenom', '')} ({p_chk.get('matricule', '')})"
@@ -2798,6 +3258,7 @@ elif page == "Demande de stage":
                              "Étudiant", "Avis précédents réinitialisés — nouvelle signature et nouveaux avis requis",
                              (edit_auth_row[1] if edit_auth_row else "") or "Modification autorisée"))
                         con.execute("DELETE FROM autorisations_modification WHERE demande_id=?", (rid,))
+                        con.execute("DELETE FROM paiements WHERE cle LIKE ?", (f"D{rid}:%",))
                     else:
                         cur = con.execute("""INSERT INTO demandes (date_soumission,departement,matricule,nom,prenom,nom_arabe,prenom_arabe,
                             promotion,groupe,sous_groupe,telephone,email,entreprise,secteur,adresse_entreprise,wilaya_entreprise,
@@ -2812,6 +3273,7 @@ elif page == "Demande de stage":
                     con.execute("UPDATE demandes SET filiere=?, specialite=?, structure=?, departement=? WHERE id=?",
                         (main_student.get("filiere", ""), main_student.get("specialite", ""),
                          main_student.get("structure", ""), main_student.get("departement", DEPARTEMENT_ACTUEL), rid))
+                    con.execute("UPDATE demandes SET zone_indemnite=? WHERE id=?", (zone_indemnite, rid))
                     # Dossiers individuels : un CCP et un chèque barré par étudiant.
                     save_dossiers(con, rid, participants, cheque_by_key)
                     # Les trois documents institutionnels sont générés dès la demande,
@@ -3047,6 +3509,8 @@ elif page == "Administration":
     elif pwd and pwd == expected:
         departement_admin = st.selectbox("Département à afficher", DEPARTEMENTS_FGE, key="admin_department_filter")
         render_stage_dashboard(students, DB_FILE, "admin", departement=departement_admin)
+        render_etat_engagement(departement_admin, "admin")
+        render_jours_feries("admin")
         st.divider()
         with db_connect() as con:
             data = pd.read_sql_query("""SELECT id,date_soumission,departement,filiere,specialite,structure,matricule,nom,prenom,nom_arabe,prenom_arabe,promotion,
@@ -3205,6 +3669,7 @@ elif page == "Administration":
                 con.execute("DELETE FROM demandes")
                 con.execute("DELETE FROM autorisations_nouveau_stage")
                 con.execute("DELETE FROM dossiers_etudiants")
+                con.execute("DELETE FROM paiements WHERE cle LIKE 'D%'")
                 con.execute("DELETE FROM sqlite_sequence WHERE name IN ('demandes', 'dossiers_etudiants')")
                 con.commit()
             for session_key in ("active_request_id", "active_pdf"):
@@ -3309,6 +3774,8 @@ elif page == "Chef de département":
     if pwd_chef and pwd_chef == expected_chef:
         departement_chef = st.selectbox("Département à traiter", DEPARTEMENTS_FGE, key="chef_department_filter")
         render_stage_dashboard(students, DB_FILE, "chef", departement=departement_chef)
+        render_etat_engagement(departement_chef, "chef")
+        render_jours_feries("chef")
         st.divider()
         with db_connect() as con:
             ensure_all_dossiers(con)
@@ -3697,6 +4164,22 @@ elif page == "Vice-doyen":
                                 "L'étudiant n'est pas bloqué et pourra déposer une nouvelle demande.")
                         st.rerun()
     elif pwd_vd:
+        st.error("Mot de passe incorrect.")
+
+if page == "Comptabilité et paiement":
+    st.title("Comptabilité et paiement")
+    pwd_compta = st.text_input("Mot de passe Comptabilité", type="password", key="pwd_compta")
+    try:
+        expected_compta = st.secrets.get("COMPTA_PASSWORD", os.getenv("COMPTA_PASSWORD", ""))
+    except Exception:
+        expected_compta = os.getenv("COMPTA_PASSWORD", "")
+    if not expected_compta:
+        st.warning("Configurez COMPTA_PASSWORD dans les secrets Streamlit pour activer cet espace.")
+    elif pwd_compta and pwd_compta == expected_compta:
+        departement_compta = st.selectbox("Département", DEPARTEMENTS_FGE, key="compta_department_filter")
+        render_comptabilite(departement_compta)
+        render_jours_feries("compta")
+    elif pwd_compta:
         st.error("Mot de passe incorrect.")
 
 st.divider()
