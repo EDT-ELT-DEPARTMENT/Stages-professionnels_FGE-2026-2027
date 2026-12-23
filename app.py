@@ -2069,7 +2069,7 @@ def construire_etat_engagement(con, departement):
 
 
 def render_etat_engagement(departement, prefix):
-    st.markdown("### 💰 État d'engagement d'indemnité étudiants")
+    st.markdown("###  État d'engagement d'indemnité étudiants")
     try:
         with db_connect() as con:
             ensure_all_dossiers(con)
